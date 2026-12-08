@@ -12,8 +12,8 @@ static constexpr uint8_t FRAME_PREAMBLE = 0xF5;
 static constexpr uint8_t FRAME_START = 0x1C;
 static constexpr uint8_t FRAME_END = 0x1D;
 // Byte stuffing (SPEC 2.4): after the start byte, 1C goes out as 1B 01, 1B as 1B 02 and
-// 1D as 1B 03. Only 1D -> 1B 03 has been seen from a TM2. The other two are pyrainbird's
-// and the ME3 captures' table, not "the byte minus 1A", which would swap them.
+// 1D as 1B 03. A TM2 has sent 1C and 1D this way; 1B is the code left over, as pyrainbird
+// and the ME3 captures have it. "The byte minus 1A" would swap 1B and 1C.
 static constexpr uint8_t FRAME_ESCAPE = 0x1B;
 inline bool frame_needs_escape(uint8_t byte) { return byte >= FRAME_ESCAPE && byte <= FRAME_END; }
 // The code after 1B for a byte that frame_needs_escape().
@@ -24,8 +24,6 @@ inline uint8_t frame_escape_code(uint8_t byte) {
 inline uint8_t frame_unescape(uint8_t code) {
   return code == 0x01 ? FRAME_START : code == 0x02 ? FRAME_ESCAPE : code == 0x03 ? FRAME_END : 0;
 }
-// Bit n set: byte 1B + n was escaped (bit 0 for 1B, bit 1 for 1C, bit 2 for 1D).
-inline uint8_t frame_escape_bit(uint8_t byte) { return static_cast<uint8_t>(1u << (byte - FRAME_ESCAPE)); }
 static constexpr size_t MAX_PAYLOAD = 64;
 // The worst case escapes every length, payload and checksum byte.
 static constexpr size_t MAX_FRAME_BYTES = 4 + 2 * (1 + MAX_PAYLOAD + 1) + 1;
@@ -38,8 +36,6 @@ uint8_t frame_checksum(uint8_t length, const uint8_t *payload);
 struct Frame {
   uint8_t payload[MAX_PAYLOAD]{};
   uint8_t length{0};
-  uint8_t escaped{0};  // frame_escape_bit() of each byte that arrived escaped
-  uint8_t plain{0};    // frame_escape_bit() of each 1B, 1C or 1D that arrived as itself
 };
 
 // Request: F5 F5 1C. Reply: F5 F5 F5 1C. Length, payload and checksum bytes are escaped.

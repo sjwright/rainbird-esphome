@@ -301,8 +301,6 @@ TEST_CASE("escaped frames decode, checked by their checksum") {
   std::vector<Frame> frames = frames_from_bytes(wire.data(), wire.size());
   REQUIRE(frames.size() == 1);
   check_payload(frames[0], from_hex("CC 0C 38 1D 0D B7 EA 00 00 01 01 FF FF 00 00 00"));
-  CHECK(frames[0].escaped == frame_escape_bit(0x1D));
-  CHECK(frames[0].plain == 0);
 
   // What encode_frame writes, find_frames reads back.
   const uint8_t all[] = {0x1B, 0x1C, 0x1D, 0x00, 0x1B};
@@ -311,27 +309,23 @@ TEST_CASE("escaped frames decode, checked by their checksum") {
   frames = frames_from_bytes(frame, size);
   REQUIRE(frames.size() == 1);
   check_payload(frames[0], std::vector<uint8_t>(all, all + sizeof(all)));
-  CHECK(frames[0].escaped == (frame_escape_bit(0x1B) | frame_escape_bit(0x1C) | frame_escape_bit(0x1D)));
 
-  // A plain frame still decodes plain, with no escapes noted.
+  // A plain frame still decodes.
   auto plain = from_hex("F5 F5 F5 1C 10 CC 0C 38 1E 0D B7 EA 00 00 01 01 FF FF 00 00 00 EC 1D");
   frames = frames_from_bytes(plain.data(), plain.size());
   REQUIRE(frames.size() == 1);
-  CHECK(frames[0].escaped == 0);
-  CHECK(frames[0].plain == 0);
+  check_payload(frames[0], from_hex("CC 0C 38 1E 0D B7 EA 00 00 01 01 FF FF 00 00 00"));
 
-  // A 1C sent as itself still decodes, and is noted as unescaped.
+  // A 1C sent as itself still decodes.
   auto raw = from_hex("F5 F5 F5 1C 03 4C 1C 00 6B 1D");
   frames = frames_from_bytes(raw.data(), raw.size());
   REQUIRE(frames.size() == 1);
   check_payload(frames[0], from_hex("4C 1C 00"));
-  CHECK(frames[0].escaped == 0);
-  CHECK(frames[0].plain == frame_escape_bit(0x1C));
 
   // A wrong checksum is still refused, escaped or not.
   auto bad = from_hex("F5 F5 F5 1C 10 CC 0C 38 1B 03 0D B7 EA 00 00 01 01 FF FF 00 00 00 EC 1D");
   CHECK(frames_from_bytes(bad.data(), bad.size()).empty());
-  // 1B 01 is 1C and 1B 02 is 1B, the table pyrainbird and the ME3 captures give. A 27-minute
+  // 1B 01 is 1C, as a TM2 sent it on 17 Nov 2026, and 1B 02 is 1B. A 27-minute
   // run of zone 3 (1B in the payload) as a reply: 1C 04 39 00 03 1B 02 5B 1D.
   auto run27 = from_hex("F5 F5 F5 1C 04 39 00 03 1B 02 5B 1D");
   frames = frames_from_bytes(run27.data(), run27.size());

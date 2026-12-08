@@ -111,16 +111,15 @@ entity, going out as a single 2-byte frame, along with `42`, `3A` and `49`.
 Nothing in the repo records the controller answering one sent that way. If it
 does not, the log now says "No reply to 38" and `on_no_reply` runs.
 
-### The escape table and the 100-minute run limit
+### Escaped requests and the 100-minute run limit
 
-Both now follow pyrainbird's later commits rather than a capture (SPEC 2.4 and
-5.4). The hub escapes `1C` as `1B 01` and `1B` as `1B 02`, the other way
-round from before, and refuses manual runs and the zone test over 100
-minutes. On 17 November at 19:28, firmware built from `292a179` decoded every
-`4C` while the controller's minute was 28 (`1C`). That rules out the old order
-for a `1C` in a reply, unless the controller sent it unescaped. The log now
-names every `1B`, `1C` or `1D` in every frame, escaped or not, so the next
-xx:27–xx:29 shows which. Requests are still unproven: no request with one of
-those bytes has been sent. A 101-minute `39` with `send_raw` would settle the
-limit.
+The escape table follows pyrainbird's order, and replies have confirmed it
+for `1C` and `1D` (SPEC 2.4). Requests are still unproven: no request with a
+`1B`, `1C` or `1D` has been sent yet, so it is not known whether the
+controller expects them escaped. A NAK or no answer straight after a `Send`
+line holding one of them points here. The first chance is a clock sync at
+minute 27–29, or a 27- or 28-minute manual run.
 
+Manual runs and the zone test are refused over 100 minutes, following
+pyrainbird and an ESP-RZXe report (SPEC 5.4). A 101-minute `39` with
+`send_raw` would settle it for the TM2.

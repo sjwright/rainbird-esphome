@@ -235,20 +235,26 @@ These were computed from the rule above, not captured.
 - Keep one request in flight at a time. pyrainbird notes that controllers only
   handle one client request at a time. **[doc]**
 
-### 2.4 Byte stuffing [wire] [code] [ME3]
+### 2.4 Byte stuffing [wire] [ME3]
 
 After the `1C` start byte, the controller sends a `1B`, `1C` or `1D` as `1B`
 followed by a code. The length and checksum count the original bytes.
 
 | Byte | On the wire | Seen |
 |------|-------------|------|
-| `1C` | `1B 01` | pyrainbird and the ME3; not yet from a TM2 |
-| `1B` | `1B 02` | pyrainbird and the ME3; not yet from a TM2 |
+| `1C` | `1B 01` | **[wire]** 17 Nov 2026 |
+| `1B` | `1B 02` | pyrainbird and the ME3; the only code left. Not yet from a TM2 |
 | `1D` | `1B 03` | **[wire]** 13 Nov 2026 |
 
-⚠ **Conflict** with this section's earlier reading, "the byte minus `1A`",
-which swaps the first two (`1B → 1B 01`, `1C → 1B 02`). That rule was fitted
-to the one `1D` sample and nothing else. Three things favour the table above:
+`1C → 1B 01` was seen in every `4C` reply while the controller's minute was
+28, from 20:28 to 20:29 local time on 17 November 2026. The hub logged
+`Receiver CC: 1C arrived as 1B 01` each time, and each reply passed its
+checksum and set the clock.
+
+This replaces the section's earlier reading, "the byte minus `1A`", which
+swapped the first two (`1B → 1B 01`, `1C → 1B 02`). That rule was fitted to
+the one `1D` sample and nothing else. Before the capture, three things already
+favoured the table above:
 
 - pyrainbird's frame code (`pyrainbird/testing/crypto.py`, #650) has it. The
   commits that later corrected that file's preamble from the LNK2 firmware
@@ -261,10 +267,8 @@ to the one `1D` sample and nothing else. Three things favour the table above:
 - An arbitrary order is an odd thing to make up. Someone inventing a rule
   would more likely have picked the arithmetic one.
 
-The hub uses the table above both ways. With one escaped byte in a frame, the
-wrong table fails the checksum, so the first escaped `1B` or `1C` in a reply
-settles it: `4C` at :27 or :28 seconds does it. With a `1B` and a `1C` both
-in a frame, the two readings give the same checksum.
+The hub uses the table above both ways. A reply with minute 27 (`1B`) would
+confirm the last row.
 
 Seen once, in a `4C` reply with the clock at 12:56:29
 (`tests/captures/tm2-escaped-reply.txt`):
@@ -275,14 +279,13 @@ payload:  CC 0C 38 1D 0D B7 EA 00 00 01 01 FF FF 00 00 00          (16 bytes, ch
 ```
 
 The frame is one byte longer than `len` says, and `EB` is the checksum of the
-payload with `1D`, not of the bytes on the wire. One sample also fits another rule:
-XOR with `1E` gives `1D → 03` and `1C → 02`, but `1B → 05`.
+payload with `1D`, not of the bytes on the wire.
 
 Unknown: whether requests must be escaped too. The hub escapes them, with the
-same table. It logs every `1B`, `1C` or `1D` in every frame, both ways: each
-escape it sends, each one it receives, and any of the three that arrives
-unescaped. A NAK or a timeout right after a send line points here. It decodes a reply plain first, then
-with escapes undone, and takes either only with a good checksum and end byte.
+same table. A NAK or a timeout right after sending a request that holds one of
+the three bytes points here; the `Send` line shows the payload. It decodes a
+reply plain first, then with escapes undone, and takes either only with a good
+checksum and end byte.
 
 **Relevance:** `4C` carries the time, so without this its reply fails at
 :27–:29 seconds, and for three minutes every hour at xx:27–xx:29. Any field
@@ -1191,8 +1194,10 @@ component's debug log will settle most of them.
 17. **Receive LED current** (1.3): how much current does J2 deliver into an
     LED? Measure it with a meter in series with optocoupler 1's LED. It
     decides which optocoupler grade and load resistor give clean edges.
-18. **Escape table** (2.4): capture a reply with an escaped `1B` or `1C`, such
-    as `4C` at :27 or :28 seconds.
+18. **Escape table** (2.4): `1C` and `1D` are confirmed in replies. Still to
+    see: `1B` in a reply (`4C` at minute 27), and whether the controller takes
+    escaped requests: a request carrying one of the three bytes, such as a
+    clock set at minute 27–29 or a 27-minute `39`.
 19. **Manual run limit** (5.4): does a TM2 refuse a 101-minute `39`?
 20. **Frequency codes `4` and `5`** (pages `10`–`12`): can the TM2 set or
     report them, and which odd code skips the 31st?

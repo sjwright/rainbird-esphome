@@ -193,8 +193,6 @@ class RainbirdComponent final : public PollingComponent, private BoardSink {
   void show_text(void *entity, const std::string &text) override;
   void show_unknown(Domain domain, void *entity) override;
 
-  void note_escapes_(const ByteBuf &payload);
-  void note_escapes_(const Frame &frame, const char *which);
   void deliver_frame_(const Frame &frame, const char *which, bool controller);
   void transmit_(const Transmission &tx);
   void release_receiver_pads_();
