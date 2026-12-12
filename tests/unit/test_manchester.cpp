@@ -3,6 +3,7 @@
 #include "hex.h"
 #include "manchester.h"
 
+#include <climits>
 #include <vector>
 
 using namespace esphome::rainbird;
@@ -39,6 +40,8 @@ TEST_CASE("half-bit windows are ±30%") {
   CHECK(manchester_halves(-208) == 1);
   CHECK(manchester_halves(416) == 2);
   CHECK(manchester_halves(1000) == 0);
+  CHECK(manchester_halves(INT32_MIN) == 0);
+  CHECK(manchester_halves(INT32_MAX) == 0);
 }
 
 TEST_CASE("F5 encodes to merged half-bits") {

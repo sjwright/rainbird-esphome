@@ -1,6 +1,5 @@
 #include "rainbird.h"
 
-#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -190,7 +189,7 @@ void RainbirdComponent::loop() {
     this->disable_loop();
     return;
   }
-  uint32_t now = App.get_loop_component_start_time();
+  uint32_t now = millis();
   this->session_->tick(now);
   // A page write queued by the read that just finished is logged before it goes out.
   this->handle_events_();
@@ -634,10 +633,17 @@ std::string RainbirdComponent::program_name_(uint8_t program) const {
   return std::string("Program ") + static_cast<char>('A' + program);
 }
 
-bool RainbirdComponent::local_timestamp_(uint32_t seconds_since_2000, std::string *out) const {
+bool RainbirdComponent::local_timestamp_(uint32_t seconds_since_2000, std::string *out) {
 #ifdef USE_TIME
   if (this->time_ == nullptr || out == nullptr) {
     return false;
+  }
+  // Home Assistant time installs the timezone when HA connects, not at boot. Skip caching until
+  // the clock is valid so a pre-sync UTC conversion cannot stick after the timezone arrives.
+  bool valid = this->time_->now().is_valid();
+  if (valid && this->cached_timestamp_valid_ && this->cached_timestamp_s_ == seconds_since_2000) {
+    *out = this->cached_timestamp_text_;
+    return true;
   }
   // The controller stamps its own wall clock (SPEC 8.11). Read those fields as
   // local time in time_id's zone to get the instant, then publish it in UTC.
@@ -648,6 +654,11 @@ bool RainbirdComponent::local_timestamp_(uint32_t seconds_since_2000, std::strin
   gmtime_r(&utc, &tm);
   char buf[32];
   strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S+00:00", &tm);
+  if (valid) {
+    this->cached_timestamp_valid_ = true;
+    this->cached_timestamp_s_ = seconds_since_2000;
+    this->cached_timestamp_text_ = buf;
+  }
   *out = buf;
   return true;
 #else
@@ -793,9 +804,10 @@ void RainbirdComponent::publish_ends_at_(uint16_t seconds) {
   if (this->ends_at_sensors_.empty() || this->time_ == nullptr)
     return;
   // Without a clock there is no end time to give. The next reading tries again.
-  if (!this->time_->now().is_valid())
+  ESPTime now = this->time_->now();
+  if (!now.is_valid())
     return;
-  if (this->ends_at_.reading(seconds, static_cast<int64_t>(this->time_->timestamp_now())))
+  if (this->ends_at_.reading(seconds, static_cast<int64_t>(now.timestamp)))
     this->show_ends_at_();
 #else
   (void) seconds;

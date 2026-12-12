@@ -20,7 +20,8 @@ struct ModelLimits {
 };
 
 struct RequestList {
-  static constexpr size_t CAP = 24;
+  // short_poll() adds at most 8 requests and slow_poll() at most 4.
+  static constexpr size_t CAP = 12;
   ByteBuf items[CAP]{};
   uint8_t count{0};
 

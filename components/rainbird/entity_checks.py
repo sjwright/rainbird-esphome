@@ -18,7 +18,7 @@ from .const import (
     GENERATED_INDEX,
     GENERATED_KIND,
 )
-from .entity_kinds import KINDS_BY_ID, NO_PROGRAM, NO_ZONE, FanOut, KindId, Scope, Write
+from .entity_kinds import DAYS, KINDS_BY_ID, NO_PROGRAM, NO_ZONE, FanOut, KindId, Scope, Write
 from .models import ESP_TM2
 
 BindingKey = tuple[int, int, int, int]
@@ -44,13 +44,18 @@ def _generated_key(item: dict) -> BindingKey:
 
 def _label(domain: str, entry: dict, binding: Binding) -> str:
     kind = binding.kind
+    if kind.scope is Scope.CONTROLLER:
+        return f"{domain} {kind.key}"
     where = (
         f"zone {binding.zone}" if kind.scope is Scope.ZONE else f"program {entry.get(CONF_PROGRAM)}"
     )
-    if kind.fan_out is FanOut.SLOT:
+    if kind.fan_out is FanOut.PROGRAM:
+        where += f" program {entry.get(CONF_PROGRAM)}"
+    elif kind.fan_out is FanOut.SLOT:
         where += f" slot {binding.index + 1}"
     elif kind.fan_out is FanOut.DAY:
-        where += f" day {binding.index}"
+        day = DAYS[binding.index] if binding.index < len(DAYS) else f"day {binding.index}"
+        where += f" {day}"
     return f"{domain} {kind.key} for {where}"
 
 

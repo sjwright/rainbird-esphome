@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install tools
-        run: pip install ruff yamllint pytest clang-format esphome==2026.9.1
+        run: pip install ruff yamllint pytest clang-format esphome==2026.11.2
       - name: Lint
         run: |
           ruff check components tests tools
@@ -39,6 +39,7 @@ jobs:
           - "2026.9.0"
           - "2026.9.1"
           - "2026.10.0"
+          - "latest"
         config:
           - tests/components/rainbird/test.esp32-idf.yaml
           - tests/components/rainbird/test.esp32-ard.yaml
@@ -57,7 +58,12 @@ jobs:
             pio-${{ matrix.esphome }}-
             pio-
       - name: Install ESPHome
-        run: pip install esphome==${{ matrix.esphome }}
+        run: |
+          if [ "${{ matrix.esphome }}" = "latest" ]; then
+            pip install esphome
+          else
+            pip install "esphome==${{ matrix.esphome }}"
+          fi
       - name: Check configs
         run: |
           esphome config examples/minimal.yaml

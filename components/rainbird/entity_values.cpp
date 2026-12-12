@@ -294,6 +294,7 @@ std::string serial_text(const Identity &identity) {
   }
   static const char *digits = "0123456789ABCDEF";
   std::string out;
+  out.reserve(sizeof(identity.serial.bytes) * 2);
   for (uint8_t byte : identity.serial.bytes) {
     out.push_back(digits[byte >> 4]);
     out.push_back(digits[byte & 0x0F]);

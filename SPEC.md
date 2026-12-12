@@ -29,11 +29,21 @@ Four sources feed this document:
   command schema (`pyrainbird/resources/sipcommands.yaml`), decoders
   (`pyrainbird/rainbird.py`), docs (`docs/*.md`) and test captures of real
   device replies (`tests/testdata/*.yaml`) supply the command set. Later
-  commits, read up to `2b23d42` (17 November 2026), add a device emulator
-  (`pyrainbird/testing/`). Cited where used: the escape table (2.4), the manual
-  run limit (5.4), the program frequency codes (pages `10`–`12`) and the queue
-  program bits (5.3). The emulator's own defaults are not evidence of what a
-  TM2 does.
+  commits, read up to `cf9dc1c` (6 December 2026, checked 8 December), add a
+  device emulator (`pyrainbird/testing/`) and rewrite the protocol docs. Cited
+  where used: the escape table (2.4), the manual run limit (5.4), the program
+  frequency codes (pages `10`–`12`), the queue program bits and field names
+  (5.3), the optional schedule pages (5.6) and the faster UART link (6, 9.2).
+  The emulator's own defaults are not evidence of what a TM2 does.
+
+  ⚠ **Circular source.** pyrainbird #666 (6 December 2026) added an ESP-TM2 +
+  LNK2 section to its docs and calls it hardware-verified. It cites a comment
+  on pyrainbird discussion #611 that is no longer visible, and its content is
+  WIRE.md's: the pinout, the poll order and the same example replies. Where
+  pyrainbird's docs now agree with WIRE.md, that is not a second source. #666
+  also gives full reply strings that WIRE.md never recorded
+  (`BB 00 01 00 01 67 …`, `BD 00 00 00 00 00`). Treat those as **[doc]**, not
+  **[test]**.
 
 The LNK2 is a bridge. The hex string pyrainbird puts in a `tunnelSip` request
 is exactly the payload the LNK2 sends down the wire inside a serial frame, and
@@ -617,9 +627,10 @@ Example **[test]**: `CC 14 0B 23 08 17 E7 00 03 00 01 FF FF 00 00 00` =
 20:11:35 on 8 Jan 2023, rain delay 3 days, sensor 0, irrigation state 1, no
 zone running.
 
-⚠ **Conflict:** pyrainbird's docs say `remainingRuntime` is in minutes. In the
-WIRE.md capture it was `0x0167` = 359 right after a 6-minute zone start, which
-can only be seconds. **Use seconds.**
+`remainingRuntime` is in **seconds**. In the WIRE.md capture it was
+`0x0167` = 359 right after a 6-minute zone start, which can only be seconds.
+pyrainbird's docs said minutes until #666 changed them to seconds, on the
+strength of this same capture (see Sources).
 
 **Relevance:** A single poll for most of the dashboard: clock, rain delay,
 rain sensor, irrigation enabled, active zone and time remaining. Use it as the
@@ -638,12 +649,14 @@ This is the running zone plus the queue of zones waiting to run.
 
 | Offset | Field | Meaning |
 |--------|-------|---------|
-| 2 | NN | Number of zones queued, including the running one **[inferred]** (5 when 5 entries are on page 1) |
+| 2 | NN | Number of zones queued, including the running one **[inferred]** (5 when 5 entries are on page 1). pyrainbird #666 calls it the manual queue count **[doc]**, but it is 5 in the capture of program A running |
+| 3 | ? | Always `00` in the captures. pyrainbird #666: automatic queue count **[doc]** |
 | 4–5 | remaining | **Seconds** left on the running zone **[test]** **[wire]** |
+| 6–7 | ? | Always `00` in the captures. pyrainbird #666: station delay still to run, in seconds (u16) **[doc]** |
 | 8 | zone | Running zone, 0 = none |
-| 9 | program | 0 = A, 1 = B, 2 = C. `FF` = none, i.e. a manual run or idle **[inferred]** |
-| 11 | AA | `01` while running, `00` when idle **[inferred]** |
-| 3, 6, 7, 10 | ? | Always `00` in the captures |
+| 9 | program | 0 = A, 1 = B, 2 = C. `FF` = none, i.e. a manual run or idle **[inferred]**. See the warning below |
+| 10 | ? | Always `00` in the captures. pyrainbird #666: status flags, `0x08` = paused **[doc]** |
+| 11 | AA | `01` while running, `00` when idle **[inferred]**. pyrainbird #666: master valve open **[doc]**, which fits the captures equally well |
 
 Examples **[test]**:
 
@@ -652,6 +665,15 @@ Examples **[test]**:
 
 pyrainbird maps any program number above 4 to 0, which loses the
 `FF` = none case. Decode the byte directly.
+
+⚠ **Manual runs: `FF` or `00`?** No page 0 reply taken during a manual run
+has been recorded. pyrainbird #666 gives `BB 00 01 00 01 67 00 00 01 00 00 01`
+for WIRE.md's 6-minute `39` run, with program `00`. Its doc also shows
+`BB 00 01 00 02 55 00 00 01 FF 00 00` for a manual run, with no source. WIRE.md
+recorded only the time left (`0x0167`), so both strings are reconstructions.
+The unit tests here assume `FF`. If the TM2 sends `00`, this byte can't tell a
+manual run from program A, and the "Active program" sensor needs another
+source (open question 21).
 
 **Page 1: the queue**
 
@@ -674,11 +696,11 @@ The top three bits come from the Rain Bird app's queue parser, as cited in
 pyrainbird #670 (`((program + 1) & 7) << 5 | zone`). The capture above, all
 `0x20`, is program A, which fits. A manual-run entry has not been captured.
 
-⚠ **Conflict:** `docs/PROTOCOL_ESP_ME_TM2.md` says the upgraded TM2 uses a
-byte-swapped, 4-byte-per-entry queue format. The TM2 test captures and
-pyrainbird's own decoder for 12- and 35-byte replies use the big-endian
-3-byte format shown above. **Trust the captures.** The other format matches
-ME3 replies (7-byte page 0).
+**Resolved:** `docs/PROTOCOL_ESP_ME_TM2.md` used to give the upgraded TM2 a
+byte-swapped, 4-byte-per-entry queue format. Since #666 it gives the
+big-endian 3-byte format above for the TM2, as the TM2 test captures and
+pyrainbird's decoder always had, and keeps the byte-swapped one for the ME3
+(7-byte page 0).
 
 **Relevance:** The running program, the time left and what runs next. Entities:
 "Active program", "Time remaining" and "Queue" sensors. The LNK2 polls page 0.
@@ -696,7 +718,9 @@ capture shows `1` while nothing is running: `C8 01` with an empty queue, and
 the controller is not switched off, so automatic schedules will run.
 **[inferred]** adidooo's ME3 teardown backs this up. It labels `C8 00` as OFF and
 `C8 01` as AUTO, and read `C8 01` while a manual run was watering. **[ME3]**
-Confirm on the TM2 by switching it to OFF.
+pyrainbird #666 now documents the same reading, from an ESP-RZXe that reports
+`C8 01` with schedules armed and nothing watering **[reported]**. Confirm on
+the TM2 by switching it to OFF.
 
 **Relevance:** Shows whether automatic watering is enabled. Binary sensor
 "Irrigation enabled". Also available as byte 10 of `CC`.
@@ -744,8 +768,11 @@ Entity: "Schedule last changed" timestamp sensor.
 ```
 
 The name comes from the Rain Bird app's command list, where it is described as
-"Get station error (auto-increment)". It is not in pyrainbird's schema and no
-reply was decoded. It is probably a per-station fault report, such as a
+"Get station error (auto-increment)". It is still not in pyrainbird's schema.
+pyrainbird #666 documents the reply as `BD PP EE EE EE EE`, the page and a
+4-byte bitmask of station faults, and tests `BD 00 00 00 00 00` for no faults.
+That string is not from any capture we can find (see Sources), so the layout
+is **[doc]**. No reply has been decoded here. It is probably a per-station fault report, such as a
 shorted solenoid wire, which the TM2 displays as an error. **[inferred]**
 
 **Relevance:** Possibly zone fault binary sensors. Until it is decoded, log
@@ -945,8 +972,10 @@ run-time pages are listed below.
 | Page | Contents |
 |------|----------|
 | `00` | Global settings |
+| `08` | Per-station cycle and soak, if the model has it **[doc]** |
 | `10`–`12` | Program A–C settings |
 | `20` | Per-station rain sensor bypass |
+| `40` | Per-station master valve enable, if the model has it **[doc]** |
 | `60`–`62` | Program A–C start times |
 | `80`–`85` | Run times, 2 stations per page |
 
@@ -1000,8 +1029,9 @@ switch.
 Codes `4` and `5` come from pyrainbird #660, which reads them for every
 program-based SIP controller, the TM2 included. It gives `2` as "odd, or odd
 excluding the 31st", so one of the two odd codes may skip the 31st. Neither
-has been seen from a TM2, and the TM2 front panel may not offer "off". The
-hub shows both and writes them only with `experimental: true`.
+has been seen from a TM2, and the TM2 front panel may not offer "off". #666
+added `4` = off to the ME/TM2 doc too, for "BLE/SIP extensions". The hub shows
+both and writes them only with `experimental: true`.
 
 Example: `A0 00 10 6A 06 01 00 64 01` = program A, cyclic every 6 days, next
 run in 1 day. Its days mask `0x6A` (Mon, Wed, Fri, Sat) is ignored because
@@ -1091,6 +1121,22 @@ exists, and the reply length for a TM2 is unknown. The write is presumably
 
 **Relevance:** One "Zone N ignores rain sensor" switch per zone.
 
+#### Pages `08` and `40`: optional per-station pages [doc]
+
+Added to pyrainbird's ME/TM2 doc in #666, from the Rain Bird app, for
+"supported models". Neither is known to exist on a TM2.
+
+```
+← A0 00 08 [SS SS CC CC] × n     soak, then cycle, in seconds (u16 each) per station
+← A0 00 40 S1 S2 … Sn            01 = station uses the master valve
+```
+
+Probe each with a read. A NAK means the TM2 doesn't have it (open question
+23).
+
+**Relevance:** Cycle-and-soak numbers and master valve switches per zone, if
+the pages exist.
+
 ---
 
 ## 6. Commands that don't apply to the ESP-TM2
@@ -1100,9 +1146,12 @@ or are entirely undocumented. Probe them with `04` before use.
 
 | Opcode | Name | Why it's excluded |
 |--------|------|-------------------|
-| `09` | AlternateBitRateSupportRequest | Name only. Might allow a faster line rate; payload unknown. |
+| `09` / `0A` | AlternateBitRateSupportRequest | Negotiates the LNK2's faster UART link (9.2) **[doc]**. Not needed for the 2400 bit/s Manchester link. |
+| `0D` / `0E` | Bit rate negotiation | Also negotiates the faster link **[doc]**. No layout. |
 | `0C` / `8C` | UniversalMessageRequest | CDT/UPT transport used by ESP-ME3, RC2, ARC8, LX. The TM2 uses legacy SIP. |
-| `2B` | SetTimeZoneRequest | Name only, no layout. |
+| `2B` | SetTimeZoneRequest | Name only, no layout. #666 also lists `2B ZZ ZZ SS SS` as a stacked manual run in seconds on Bluetooth controllers **[doc]**. |
+| `2C` | TestAllStationsSecond | `2C SS SS`: test all stations for a time in seconds. Bluetooth controllers only **[doc]**. |
+| `2D` / `2E` | PauseIrrigation / ResumeIrrigation | Bluetooth controllers only **[doc]**. Worth probing with `04`: pause and resume would be useful on the TM2 (open question 23). |
 | `32` / `B2`, `33` | Zones seasonal adjust get/set | The TM2 has no per-zone seasonal adjust. |
 | `4D` / `CD` | IrrigationStatisticsRequest | Name only; listed as unsupported on the TM2. |
 | `60`–`65` | Flow learning / flow monitor | The TM2 has no flow sensor input. |
@@ -1115,7 +1164,9 @@ or are entirely undocumented. Probe them with `04` before use.
 ### 7.1 Poll cycle
 
 The LNK2 runs a fixed poll every **12.5–15 s**, and more often just after a
-command. Each cycle sends, in this order:
+command. pyrainbird #666, citing the LNK2 firmware, gives about 10 s when idle
+and about 1 s while watering **[doc]**. The rate while watering hasn't been
+measured here. Each cycle sends, in this order:
 
 ```
 12       date
@@ -1167,7 +1218,9 @@ component's debug log will settle most of them.
 2. **`48` / `CC` irrigationState**: confirm that it means "enabled" by setting
    the controller to OFF.
 3. **`49`**: does `49 00` / `49 01` switch automatic irrigation off and on?
-4. **`3D`**: reply opcode and layout. Capture with a faulty zone.
+4. **`3D`**: reply opcode and layout. pyrainbird documents `BD PP` plus a
+   4-byte fault bitmask, with no capture behind it (5.3). Capture with a
+   faulty zone.
 5. **2-byte requests sent twice**: needed or not? Does the controller reply
    twice?
 6. **`3A`**: is the parameter minutes or a zone?
@@ -1201,6 +1254,13 @@ component's debug log will settle most of them.
 19. **Manual run limit** (5.4): does a TM2 refuse a 101-minute `39`?
 20. **Frequency codes `4` and `5`** (pages `10`–`12`): can the TM2 set or
     report them, and which odd code skips the 31st?
+21. **Queue program byte during a manual run** (5.3): capture `3B 00` while a
+    `39` run is watering. Is byte 9 `FF` or `00`?
+22. **Queue page 0 bytes 3, 6–7, 10 and 11** (5.3): check pyrainbird's names
+    against captures of a run with a station delay set, and of a paused run if
+    the TM2 can pause.
+23. **Optional pages and commands**: does the TM2 have schedule pages `08` and
+    `40` (5.6), or `2D` / `2E` pause and resume (6)? Probe with `04` and reads.
 
 ---
 
@@ -1241,7 +1301,7 @@ Frame, in both directions:
 |-------|------|---------|
 | `1C` | 1 | Start of frame |
 | `len` | 1 | Number of payload bytes. The `00` after it is not counted. |
-| `00` | 1 | adidooo calls it a role byte. `00` in both directions; its meaning is unknown. |
+| `00` | 1 | adidooo calls it a role byte. `00` in both directions. Probably the length's high byte (below). |
 | `payload` | `len` | SIP command or reply |
 | `crc` | 1 | CRC-8 over `len 00 payload`: polynomial `0x07`, initial value `00`. No reflection and no final XOR **[inferred]**, which matches the captured `87` frame. |
 | `1D` | 1 | End of frame |
@@ -1257,6 +1317,14 @@ Bytes between `1C` and `1D` are stuffed after the CRC is computed:
 Compared with the TM2: there is no `F5` preamble, the check is a CRC instead
 of a sum, and the frame has the extra `00`. Because `1D` can't appear inside a
 stuffed frame, a receiver can scan for it.
+
+pyrainbird #666, from the LNK2 firmware, describes a faster UART mode that the
+LNK2 can switch to with `09` / `0A` or `0D` / `0E`: the same `1C` / `1D`
+framing and stuffing, a 2-byte little-endian length and a table-driven CRC-8
+**[doc]**. That matches this link. It would make the `00` after `len` the high
+byte of the length, not a role byte **[inferred]**. A payload of 256 bytes or
+more would show it. Whether the ME3 starts in this mode or negotiates it
+wasn't captured.
 
 Worked examples, computed from the rules above **[inferred]**:
 
@@ -1419,7 +1487,7 @@ adidooo's own build used:
 ### 9.8 Open questions for the ME3
 
 1. Does the ME3 use the same T()?
-2. What is the `00` byte after `len`?
+2. Is the `00` byte after `len` the length's high byte (9.2)?
 3. What is the layout of the `0B` reply?
 4. What does `62` read?
 5. Where do the routing fields sit in a `0C` envelope?

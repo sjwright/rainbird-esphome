@@ -882,10 +882,14 @@ TEST_CASE("probes that only time out assume nothing; the fallback polls run") {
   REQUIRE(session.stage() == SessionStage::RUNNING);
   CHECK_FALSE(session.capabilities().has(Capability::COMBINED));
   CHECK_FALSE(session.capabilities().has(Capability::ADVANCE));
+  // begin_running_() already probed with the first fallback read (10) while the link was down;
+  // the next poll rotates to the second fallback read (12), never 4C.
+  CHECK(seen(fake, "10"));
+  CHECK_FALSE(seen(fake, "4C"));
   fake.requests.clear();
   session.poll(now);
   run_session(session, fake, now, 5000);
-  CHECK(seen(fake, "10"));
+  CHECK(seen(fake, "12"));
   CHECK_FALSE(seen(fake, "4C"));
 }
 
@@ -1482,4 +1486,176 @@ TEST_CASE("a lost link forgets what was read, keeps which zones exist, and reads
   // The schedule too, without waiting for refresh_interval.
   CHECK(seen(fake, "20 00 10"));
   CHECK(session.state().frequency[0].has_value());
+}
+
+TEST_CASE("startup falls back to idle rather than wedging when the link queue is full") {
+  EspTm2Model model;
+  SessionConfig config = config_with({Field::ZONES_RUNNING});
+  config.experimental = true;
+  Session session(model, config);
+  const uint8_t raw[] = {0x02};
+  for (size_t i = 0; i < LinkCore::QUEUE_CAP; i++) {
+    REQUIRE(session.send_raw(raw, sizeof(raw), 0) == ControlResult::QUEUED);
+  }
+  session.start(0);
+  CHECK(session.stage() == SessionStage::IDLE);
+
+  FakeController fake = FakeController::upgraded_tm2();
+  uint32_t now = run_session(session, fake, 0, 20000);
+  session.poll(now);
+  run_session(session, fake, now, 10000);
+  CHECK(session.stage() == SessionStage::RUNNING);
+}
+
+TEST_CASE("advance refuses when the queue has not been read yet") {
+  EspTm2Model model;
+  SessionConfig config = config_with({Field::ZONES_RUNNING});
+  config.experimental = true;
+  Session session(model, config);
+  FakeController fake = FakeController::upgraded_tm2();
+  session.start(0);
+  uint32_t now = run_session(session, fake, 0, 10000);
+  REQUIRE(session.stage() == SessionStage::RUNNING);
+  REQUIRE_FALSE(session.state().queue.has_value());
+  Control adv;
+  adv.op = ControlOp::ADVANCE;
+  CHECK(session.control(adv, now) == ControlResult::REFUSED_NOT_READY);
+}
+
+TEST_CASE("frequency edits refuse values outside the known codes") {
+  EspTm2Model model;
+  for (bool experimental : {false, true}) {
+    SessionConfig config = config_with({Field::ZONES_RUNNING});
+    config.allow_writes = true;
+    config.experimental = experimental;
+    Session session(model, config);
+    FakeController fake = FakeController::upgraded_tm2();
+    session.start(0);
+    uint32_t now = run_session(session, fake, 0, 10000);
+    REQUIRE(session.stage() == SessionStage::RUNNING);
+    CHECK(session.edit_schedule(Field::FREQUENCY, 0, 0, 0, -1, now) == ControlResult::REFUSED_RANGE);
+    CHECK(session.edit_schedule(Field::FREQUENCY, 0, 0, 0, FREQ_ODD_ALT + 1, now) == ControlResult::REFUSED_RANGE);
+  }
+}
+
+TEST_CASE("while the link is down, polling sends one probe without retries and resumes in full when answered") {
+  EspTm2Model model;
+  SessionConfig config = config_with({Field::ZONES_RUNNING, Field::CLOCK, Field::QUEUE, Field::SEASONAL_ADJUST});
+  config.pages.add(0x10);
+  Session session(model, config);
+  FakeController fake = FakeController::upgraded_tm2();
+  session.start(0);
+  uint32_t now = run_session(session, fake, 0, 10000);
+  REQUIRE(session.link().connected);
+
+  // Drop the link: three failed requests take it down and drop the rest of the cycle.
+  FakeController silent;
+  session.poll(now);
+  now = run_session(session, silent, now, 10000);
+  REQUIRE_FALSE(session.link().connected);
+  CHECK(silent.requests.size() == 9);  // three requests, three attempts each; the fourth is dropped
+
+  // Subsequent polls while down send a single request with no retries.
+  silent.requests.clear();
+  session.poll(now);
+  now = run_session(session, silent, now, 5000);
+  CHECK(silent.requests == std::vector<std::string>{"3F 00"});
+
+  // Once the controller answers that probe, the link comes back and immediately runs the full cycle.
+  fake.requests.clear();
+  session.poll(now);
+  now = run_session(session, fake, now, 10000);
+  CHECK(session.link().connected);
+  CHECK(seen(fake, "3F 00"));
+  CHECK(seen(fake, "4C"));
+  CHECK(seen(fake, "30 00"));
+  CHECK(seen(fake, "20 00 10"));
+  CHECK(session.state().seasonal[0].has_value());
+  CHECK(session.state().frequency[0].has_value());
+}
+
+TEST_CASE("after initial identify fails, subsequent idle polls send one attempt without retries") {
+  EspTm2Model model;
+  Session session(model, config_with({Field::ZONES_RUNNING}));
+  FakeController silent;
+  session.start(0);
+  uint32_t now = run_session(session, silent, 0, 5000);
+  REQUIRE(session.stage() == SessionStage::IDLE);
+  REQUIRE(silent.requests == std::vector<std::string>{"02", "02", "02"});
+  REQUIRE_FALSE(session.link().connected);
+
+  silent.requests.clear();
+  session.poll(now);
+  now = run_session(session, silent, now, 5000);
+  CHECK(session.stage() == SessionStage::IDLE);
+  CHECK(silent.requests == std::vector<std::string>{"02"});
+}
+
+TEST_CASE("link-down polling rotates probes so one unresponsive command cannot wedge recovery") {
+  EspTm2Model model;
+  Session session(model, config_with({Field::CLOCK, Field::QUEUE}));
+  FakeController fake = FakeController::upgraded_tm2();
+  session.start(0);
+  uint32_t now = run_session(session, fake, 0, 10000);
+  REQUIRE(session.link().connected);
+
+  // Full outage takes the link down.
+  FakeController silent;
+  session.poll(now);
+  now = run_session(session, silent, now, 10000);
+  REQUIRE_FALSE(session.link().connected);
+
+  // Controller returns, except 4C stays silent while queue reads still answer.
+  fake.replies.erase("4C");
+  fake.requests.clear();
+  session.poll(now);
+  now = run_session(session, fake, now, 5000);
+  CHECK(fake.requests == std::vector<std::string>{"4C"});
+  CHECK_FALSE(session.link().connected);
+
+  // The next poll rotates to 3B 00, which answers and brings the link back.
+  fake.requests.clear();
+  session.poll(now);
+  now = run_session(session, fake, now, 10000);
+  CHECK(session.link().connected);
+  CHECK(seen(fake, "3B 00"));
+}
+
+TEST_CASE("a short disconnect that drops queued capability retries still re-probes on recovery") {
+  EspTm2Model model;
+  Session session(model, config_with({Field::ZONES_RUNNING, Field::CLOCK, Field::QUEUE}));
+  FakeController fake = FakeController::upgraded_tm2();
+  // One capability probe times out during startup, leaving ADVANCE unknown.
+  fake.replies.erase("04 42");
+  session.start(0);
+  uint32_t now = run_session(session, fake, 0, 15000);
+  REQUIRE(session.stage() == SessionStage::RUNNING);
+  REQUIRE_FALSE(session.capability_known(0x42));
+
+  // Fast-forward to the slow poll that queues retry_probes_(), while the controller is silent.
+  FakeController silent;
+  for (int i = 0; i < 3; i++) {
+    session.poll(now);
+    now = run_session(session, fake, now, 5000);
+  }
+  REQUIRE(session.link().connected);
+  // 4th poll since startup is a slow poll: queues short_poll + retry_probes_(). The link drops
+  // on the first three short-poll failures, discarding the queued 04 42 retry.
+  session.poll(now);
+  now = run_session(session, silent, now, 15000);
+  REQUIRE_FALSE(session.link().connected);
+  REQUIRE_FALSE(session.capability_known(0x42));
+
+  // Controller comes back with 04 42 working: recovery reads status now and re-arms probe_retry_
+  // for the next slow poll, which learns the still-unknown capability.
+  fake = FakeController::upgraded_tm2();
+  session.poll(now);
+  now = run_session(session, fake, now, 15000);
+  CHECK(session.link().connected);
+  for (int i = 0; i < 4 && !session.capability_known(0x42); i++) {
+    session.poll(now);
+    now = run_session(session, fake, now, 10000);
+  }
+  CHECK(session.capability_known(0x42));
+  CHECK(session.capabilities().has(Capability::ADVANCE));
 }

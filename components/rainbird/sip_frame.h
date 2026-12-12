@@ -41,6 +41,8 @@ struct Frame {
 // Request: F5 F5 1C. Reply: F5 F5 F5 1C. Length, payload and checksum bytes are escaped.
 // Returns 0 if the payload is too long or out is short.
 size_t encode_frame(const uint8_t *payload, size_t length, bool reply, uint8_t *out, size_t cap);
+// Wire length of the frame encode_frame() would write, or 0 if invalid.
+size_t encoded_frame_size(const uint8_t *payload, size_t length, bool reply);
 
 // Every frame in one finished burst of bits (1 or 0, MSB first). Hunts for F5 F5 1C at every
 // bit; a reply's extra leading F5 sits in front of that same sequence, so one pattern covers

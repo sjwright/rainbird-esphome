@@ -106,6 +106,7 @@ TEST_CASE("every spec payload round-trips as a frame") {
     uint8_t frame[MAX_FRAME_BYTES];
     size_t n = encode_frame(payload.data(), payload.size(), SPEC_VECTORS[i].reply, frame, sizeof(frame));
     REQUIRE_MESSAGE(n > 0, SPEC_VECTORS[i].name);
+    CHECK(encoded_frame_size(payload.data(), payload.size(), SPEC_VECTORS[i].reply) == n);
     auto parsed = frames_from_bytes(frame, n);
     REQUIRE_MESSAGE(parsed.size() == 1, SPEC_VECTORS[i].name);
     check_payload(parsed[0], payload);

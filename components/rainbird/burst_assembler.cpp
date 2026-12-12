@@ -42,6 +42,16 @@ bool BurstAssembler::add_edge(uint32_t time_us, bool level_after) {
     // was read. Nothing to record; the current pulse runs on.
     return false;
   }
+  if (this->overflowed_) {
+    // Once cut off, open_.back() is no longer the preceding pulse, so leave open_ alone.
+    if (width < FILTER_US) {
+      this->glitches_++;
+    } else {
+      this->last_time_ = time_us;
+    }
+    this->level_ = level_after;
+    return false;
+  }
   if (width < FILTER_US) {
     // A glitch. Drop it and join the levels either side, as if the line had never moved.
     this->glitches_++;

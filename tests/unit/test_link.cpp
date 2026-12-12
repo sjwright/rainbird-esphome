@@ -200,6 +200,18 @@ TEST_CASE("after a request sent twice, the next waits for an answer to the secon
   Transmission next;
   CHECK_FALSE(link.next_transmission(101 + 44 + 19, &next));
   CHECK(link.next_transmission(101 + 44 + 20, &next));
+
+  // Escaped bytes in the reply lengthen its wire time and the duplicate hold with it.
+  LinkCore escaped;
+  escaped.enqueue(buf("3B 01"), Priority::POLL, 1);
+  escaped.enqueue(buf("4C"), Priority::POLL, 2);
+  REQUIRE(escaped.next_transmission(0, &tx));
+  // 5-byte payload with 3 escaped bytes (1B, 1C, 1D): 7 + 5 + 3 = 15 wire bytes = 50 ms.
+  auto escaped_reply = from_hex("BB 01 1B 1C 1D");
+  REQUIRE(encoded_frame_size(escaped_reply.data(), escaped_reply.size(), true) == 15);
+  escaped.on_frame(escaped_reply.data(), escaped_reply.size(), 100);
+  CHECK_FALSE(escaped.next_transmission(100 + 50 + 19, &next));
+  CHECK(escaped.next_transmission(100 + 50 + 20, &next));
 }
 
 TEST_CASE("after a request sent once, the next only waits the gap") {

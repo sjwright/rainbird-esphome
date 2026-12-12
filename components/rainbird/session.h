@@ -280,6 +280,7 @@ class Session {
   PackedDate date_to_set_{};
   size_t schedule_pending_{0};
   uint32_t poll_count_{0};
+  uint8_t down_probe_index_{0};  // rotates link-down probes so one unresponsive command cannot wedge recovery
   uint32_t last_schedule_read_{0};
   bool schedule_read_once_{false};
   bool schedule_stale_{false};

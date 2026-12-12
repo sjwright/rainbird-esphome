@@ -1,5 +1,7 @@
 #include "entity_board.h"
 
+#include <utility>
+
 namespace esphome::rainbird {
 
 namespace {
@@ -71,8 +73,10 @@ void EntityBoard::publish(const Readout &readout, const TextContext &context, Bo
   }
   for (Text &text : this->texts_) {
     std::string value;
-    if (text_value(text.binding, readout, context, &value) && is_new(text.shown, value))
-      sink.show_text(text.entity, value);
+    if (text_value(text.binding, readout, context, &value) && text.shown != value) {
+      text.shown = std::move(value);
+      sink.show_text(text.entity, *text.shown);
+    }
   }
 }
 

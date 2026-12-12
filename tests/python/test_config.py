@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -9,6 +10,17 @@ COMPONENTS = REPO / "components"
 ESPHOME = shutil.which("esphome")
 
 pytestmark = pytest.mark.skipif(ESPHOME is None, reason="esphome is not installed")
+
+
+def _esphome_version() -> tuple[int, int]:
+    if ESPHOME is None:
+        return (0, 0)
+    result = subprocess.run([ESPHOME, "version"], capture_output=True, text=True, check=False)
+    match = re.search(r"(\d+)\.(\d+)", result.stdout + result.stderr)
+    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+ESPHOME_VERSION = _esphome_version()
 
 COMMITTED = [
     REPO / "examples/minimal.yaml",
@@ -237,8 +249,11 @@ def test_rmt_symbol_sum(tmp_path: Path):
     [("esp32s2", "ESP32-S2"), ("esp32c2", "ESP32-C2"), ("esp32c61", "ESP32-C61")],
 )
 def test_unsupported_variants(tmp_path: Path, variant: str, needle: str):
-    kwargs = {}
-    if variant in ("esp32c2", "esp32c61"):
+    kwargs: dict = {}
+    if variant == "esp32s2":
+        # Legal per-channel RMT size for S2 so our unsupported-chip check runs on 2026.11+.
+        kwargs = {"rx_rmt": 256}
+    elif variant in ("esp32c2", "esp32c61"):
         kwargs = {
             "receive_symbols": None,
             "rx_rmt": None,
@@ -394,17 +409,40 @@ def test_clock_sync_is_off_unless_configured(tmp_path: Path):
 
 
 def test_rmt_blocks_round_up(tmp_path: Path):
-    # 449 + 48 symbols is under 512, but ESP-IDF needs 8 + 1 blocks of 64, and there are 8.
-    _expect_fail(tmp_path, "RMT symbol memory", rx_rmt=449, tx_rmt=48)
+    # S3 has 8 blocks of 48 (384 symbols). 146 + 194 = 340 <= 384, both valid per channel,
+    # but rounding up to whole blocks needs 4 + 5 = 9 blocks.
+    path = tmp_path / "fail.yaml"
+    path.write_text(_yaml(variant="esp32s3", rx_rmt=146, tx_rmt=194))
+    result = _run(path, tmp_path)
+    blob = result.stdout + result.stderr
+    assert result.returncode != 0, blob
+    assert "RMT" in blob and "memory" in blob.lower(), blob
 
 
 def test_c3_receiver_fits_the_receive_blocks(tmp_path: Path):
     # 128 symbols is 3 blocks. A C3 receiver can use only its 2 (96 symbols).
-    _expect_fail(tmp_path, "at most 2 blocks", variant="esp32c3", rx_rmt=128)
+    # Caught by wire.py on 2026.9/10 and by ESPHome's esp32_rmt validator from 2026.11.
+    _expect_fail(tmp_path, "96", variant="esp32c3", rx_rmt=128)
     path = tmp_path / "c3.yaml"
     path.write_text(_yaml(variant="esp32c3", rx_rmt=96))
     result = _run(path, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_zone_device_id(tmp_path: Path):
+    # ESPHome 2026.11 made `relation` required on `esphome.devices`.
+    relation = "      relation: child\n" if ESPHOME_VERSION >= (2026, 11) else ""
+    text = _yaml(zones="    - zone: 1\n      name: Front\n      device_id: front_device")
+    text = text.replace(
+        "  min_version: 2026.9.0\n",
+        f"  min_version: 2026.9.0\n  devices:\n    - id: front_device\n      name: Front lawn\n{relation}",
+    )
+    path = tmp_path / "device.yaml"
+    path.write_text(text)
+    result = _run(path, tmp_path)
+    blob = result.stdout + result.stderr
+    assert result.returncode == 0, blob
+    assert "device_id: front_device" in blob, blob
 
 
 def test_max_drift_has_a_floor(tmp_path: Path):
@@ -578,3 +616,33 @@ button:
           duration: 1min
 """
     _expect_fail(tmp_path, "at most 12", extra=extra)
+
+
+def test_duplicate_controller_control_label(tmp_path: Path):
+    extra = """
+number:
+  - platform: rainbird
+    rain_delay:
+      name: Rain delay
+  - platform: rainbird
+    rain_delay:
+      name: Rain delay again
+"""
+    path = tmp_path / "dup.yaml"
+    path.write_text(_yaml(extra=extra))
+    result = _run(path, tmp_path)
+    blob = result.stdout + result.stderr
+    assert result.returncode != 0, blob
+    assert "number rain_delay is defined more than once" in blob, blob
+    assert "program None" not in blob, blob
+
+
+def test_monitor_receiver_must_differ_from_receiver(tmp_path: Path):
+    path = tmp_path / "same-rx.yaml"
+    text = _yaml(rainbird_extra="  receiver_id: rx\n  monitor_receiver_id: rx\n")
+    text = text.replace("remote_receiver:\n  pin:", "remote_receiver:\n  id: rx\n  pin:")
+    path.write_text(text)
+    result = _run(path, tmp_path)
+    blob = result.stdout + result.stderr
+    assert result.returncode != 0, blob
+    assert "monitor_receiver_id must be a different remote_receiver" in blob, blob

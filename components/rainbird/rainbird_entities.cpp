@@ -99,8 +99,8 @@ bool RainbirdTime::minutes(uint16_t *out) const {
 }
 
 void RainbirdTime::control(const datetime::TimeCall &call) {
-  // A missing part keeps what this entity already shows. With no state yet, the call has to carry it.
-  if (!call.get_hour().has_value() && !this->has_state())
+  // A missing part keeps what this entity already shows. With no state yet, the call has to carry both.
+  if (!this->has_state() && (!call.get_hour().has_value() || !call.get_minute().has_value()))
     return;
   uint8_t hour = call.get_hour().value_or(this->hour_);
   uint8_t minute = call.get_minute().value_or(this->minute_);

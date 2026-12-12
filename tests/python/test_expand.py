@@ -172,6 +172,8 @@ def test_unknown_key_and_bool_zone():
         run(zones=[{"zone": 1, "colour": "green"}], programs=[])
     with pytest.raises(ConfigError, match="zone must be an integer"):
         run(zones=[{"zone": True}], programs=[])
+    with pytest.raises(ConfigError, match="disabled must be a boolean"):
+        run(zones=[{"zone": 1, "disabled": "false"}], programs=[])
 
 
 def test_defaults_cannot_set_id():

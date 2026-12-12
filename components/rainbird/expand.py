@@ -196,7 +196,9 @@ def _zones(
         name = raw.get("name") or f"Zone {number}"
         if not isinstance(name, str):
             raise ConfigError(f"Zone {number} name must be a string")
-        disabled = bool(raw.get(CONF_DISABLED, False))
+        disabled = raw.get(CONF_DISABLED, False)
+        if not isinstance(disabled, bool):
+            raise ConfigError(f"Zone {number} disabled must be a boolean")
         decls.append(ZoneDecl(number, zone_id, name, disabled, raw.get("device_id"), raw))
     return tuple(decls)
 

@@ -237,15 +237,18 @@ def validate_hub(config: dict) -> None:
                 f"and room for escaped queue replies. Use an {_SUPPORTED}."
             )
 
-    seen = set()
+    if (
+        CONF_MONITOR_RECEIVER_ID in config
+        and config[CONF_MONITOR_RECEIVER_ID] == config[CONF_RECEIVER_ID]
+    ):
+        raise cv.Invalid(
+            "monitor_receiver_id must be a different remote_receiver from receiver_id."
+        )
+
     for key in (CONF_RECEIVER_ID, CONF_MONITOR_RECEIVER_ID):
         if key not in config:
             continue
-        ident = config[key]
-        if ident in seen:
-            continue
-        seen.add(ident)
-        _check_receiver(declaring(ident), variant)
+        _check_receiver(declaring(config[key]), variant)
 
     if not config.get(CONF_LISTEN_ONLY) and CONF_TRANSMITTER_ID in config:
         _check_transmitter(declaring(config[CONF_TRANSMITTER_ID]))

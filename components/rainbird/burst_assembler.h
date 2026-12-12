@@ -20,8 +20,13 @@ class BurstAssembler {
   // Room for a 64-byte payload and its framing with every bit as two half-bit pulses (1136),
   // and spare. A burst that runs past it is cut off there.
   static constexpr size_t MAX_PULSES = 2048;
+  // Steady-state capacity reserved on both buffers so swap() avoids reallocating normal bursts.
+  static constexpr size_t INITIAL_PULSES = 512;
 
-  BurstAssembler() { this->open_.reserve(MAX_PULSES); }
+  BurstAssembler() {
+    this->open_.reserve(INITIAL_PULSES);
+    this->closed_.reserve(INITIAL_PULSES);
+  }
 
   // One edge, in time order: the clock in microseconds and the line level after it. True when
   // this edge came after an idle gap and so closed the burst before it: take burst() before

@@ -218,7 +218,7 @@ class RainbirdComponent final : public PollingComponent, private BoardSink {
   bool slot_minutes_(uint8_t program, uint8_t index, uint16_t *minutes) const;
   std::string zone_name_(uint8_t zone) const;
   std::string program_name_(uint8_t program) const;
-  bool local_timestamp_(uint32_t seconds_since_2000, std::string *out) const;
+  bool local_timestamp_(uint32_t seconds_since_2000, std::string *out);
 
   const char *model_name_{""};
   remote_base::RemoteTransmitterBase *transmitter_{nullptr};
@@ -265,6 +265,9 @@ class RainbirdComponent final : public PollingComponent, private BoardSink {
   uint32_t clock_checked_serial_{0};  // the controller clock reading last compared
 #ifdef USE_TIME
   time::RealTimeClock *time_{nullptr};
+  bool cached_timestamp_valid_{false};
+  uint32_t cached_timestamp_s_{0};
+  std::string cached_timestamp_text_{};
 #endif
 
   EspTm2Model model_{};

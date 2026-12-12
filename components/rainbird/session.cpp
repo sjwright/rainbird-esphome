@@ -147,13 +147,21 @@ void Session::identify_() {
     challenge = 1;
   }
   this->handshake_challenge_ = challenge;
+  Delivery delivery = this->link_down_() ? Delivery::NO_RETRY : Delivery::NORMAL;
+  if (!this->enqueue_(request_handshake(challenge), Priority::FOLLOW_UP, TagKind::HANDSHAKE, 1, delivery)) {
+    this->set_stage_(SessionStage::IDLE);
+    return;
+  }
   this->set_stage_(SessionStage::HANDSHAKE);
-  this->enqueue_(request_handshake(challenge), Priority::FOLLOW_UP, TagKind::HANDSHAKE, 1);
 }
 
 void Session::send_identify_() {
+  Delivery delivery = this->link_down_() ? Delivery::NO_RETRY : Delivery::NORMAL;
+  if (!this->enqueue_(request_model(), Priority::FOLLOW_UP, TagKind::IDENTIFY, 0, delivery)) {
+    this->set_stage_(SessionStage::IDLE);
+    return;
+  }
   this->set_stage_(SessionStage::IDENTIFY);
-  this->enqueue_(request_model(), Priority::FOLLOW_UP, TagKind::IDENTIFY);
 }
 
 void Session::handle_handshake_(const Completion &done) {
@@ -172,8 +180,10 @@ void Session::handle_handshake_(const Completion &done) {
         event.reason = "the controller's answer to our challenge is not the expected one";
         this->push_event_(event);
       }
-      this->enqueue_(request_handshake_answer(handshake_answer(done.reply.handshake.challenge)), Priority::FOLLOW_UP,
-                     TagKind::HANDSHAKE, 2);
+      if (!this->enqueue_(request_handshake_answer(handshake_answer(done.reply.handshake.challenge)),
+                          Priority::FOLLOW_UP, TagKind::HANDSHAKE, 2)) {
+        this->set_stage_(SessionStage::IDLE);
+      }
       return;
     }
     // A NAK or any other answer: this controller has no handshake. Identify as before.
@@ -207,13 +217,16 @@ void Session::restart_() {
   this->link_.drop_queued(Priority::POLL);
   this->link_.drop_queued(Priority::FOLLOW_UP);
   this->caps_ = Capabilities{};
+  this->caps_assumed_ = false;
   this->probe_retry_ = false;
   this->date_after_time_ = false;
   this->writes_permitted_ = false;
   this->schedule_read_once_ = false;
   this->schedule_stale_ = false;
   this->event_known_ = false;
+  this->hold_ = false;
   this->poll_count_ = 0;
+  this->down_probe_index_ = 0;
   this->identify_();
 }
 
@@ -264,6 +277,22 @@ void Session::poll(uint32_t now_ms) {
   }
   // One cycle at a time. A cycle still queued or in flight is not doubled up.
   if (this->link_.queued(Priority::POLL) > 0) {
+    return;
+  }
+  if (this->link_down_()) {
+    // While the link is down, send one probe with no retries, rotating across short-poll
+    // reads (and 02 when only one or none exists) so one unresponsive command cannot hold
+    // the hub offline until re-identification.
+    RequestList list;
+    this->model_.short_poll(this->caps_, this->config_.used, &list);
+    ByteBuf probe = request_model();
+    if (list.count > 1) {
+      probe = list.items[this->down_probe_index_ % list.count];
+    } else if (list.count == 1 && (this->down_probe_index_ & 1u) == 0) {
+      probe = list.items[0];
+    }
+    this->down_probe_index_++;
+    this->enqueue_(probe, Priority::POLL, TagKind::POLL, 0, Delivery::NO_RETRY);
     return;
   }
   RequestList list;
@@ -438,29 +467,46 @@ void Session::retry_probes_() {
 }
 
 void Session::set_connected_(bool connected, uint32_t now_ms) {
-  if (!this->link_status_.connected_known || this->link_status_.connected != connected) {
-    this->revision_++;
-    if (!connected) {
-      this->down_since_ = now_ms;
-      // Commands do not outlive a disconnect: one queued now could run minutes later, or on
-      // a different controller. The edit loses its next step with them.
-      this->link_.drop_queued(Priority::USER);
-      this->date_after_time_ = false;  // its time was dropped with the other commands
-      this->editor_.drop_waiting();    // and so are the edits waiting behind the one in flight
-      // What was read is no longer known to be true: a zone shown running may have stopped.
-      // Everything is read again when the controller answers, the schedule included.
-      this->forget_state_(true);
-      this->schedule_stale_ = this->schedule_read_once_;
-      if (this->editor_.active()) {
-        this->fail_edit_("the controller stopped answering");
-      }
-    }
-    SessionEvent event;
-    event.kind = connected ? SessionEventKind::LINK_UP : SessionEventKind::LINK_DOWN;
-    this->push_event_(event);
-  }
+  bool was_down = this->link_status_.connected_known && !this->link_status_.connected;
+  bool changed = !this->link_status_.connected_known || this->link_status_.connected != connected;
   this->link_status_.connected_known = true;
   this->link_status_.connected = connected;
+  if (!changed) {
+    return;
+  }
+  this->revision_++;
+  this->down_probe_index_ = 0;
+  if (!connected) {
+    this->down_since_ = now_ms;
+    // Commands do not outlive a disconnect: one queued now could run minutes later, or on
+    // a different controller. The edit loses its next step with them.
+    this->link_.drop_queued(Priority::USER);
+    this->link_.drop_queued(Priority::POLL);
+    if (this->stage_ == SessionStage::RUNNING) {
+      this->link_.drop_queued(Priority::FOLLOW_UP);
+    }
+    this->date_after_time_ = false;  // its time was dropped with the other commands
+    this->editor_.drop_waiting();    // and so are the edits waiting behind the one in flight
+    // What was read is no longer known to be true: a zone shown running may have stopped.
+    // Everything is read again when the controller answers, the schedule included.
+    this->forget_state_(true);
+    this->schedule_stale_ = this->schedule_read_once_;
+    if (this->editor_.active()) {
+      this->fail_edit_("the controller stopped answering");
+    }
+  }
+  SessionEvent event;
+  event.kind = connected ? SessionEventKind::LINK_UP : SessionEventKind::LINK_DOWN;
+  this->push_event_(event);
+  if (connected && was_down && this->stage_ == SessionStage::RUNNING) {
+    // Everything was forgotten when the link went down; read it all again now, slow group included.
+    // Defer capability retries until the next slow group (as begin_running_() does) so probes a
+    // controller ignores cannot knock a freshly recovered link straight back down.
+    this->probe_retry_ = false;
+    this->poll_count_ = 0;
+    this->poll(now_ms);
+    this->probe_retry_ = true;
+  }
 }
 
 void Session::forget_state_(bool keep_zones) {
@@ -812,6 +858,9 @@ ControlResult Session::control(const Control &command, uint32_t now_ms) {
       if (!this->caps_.has(Capability::ADVANCE)) {
         return this->unsupported_(Capability::ADVANCE);
       }
+      if (!this->state_.queue.has_value()) {
+        return ControlResult::REFUSED_NOT_READY;
+      }
       uint8_t next = 0;
       if (!this->next_queued_zone_(0, &next)) {
         return ControlResult::REFUSED_NOT_RUNNING;
@@ -920,9 +969,14 @@ ControlResult Session::edit_schedule(Field field, uint8_t zone, uint8_t program,
   if (this->link_down_()) {
     return ControlResult::REFUSED_LINK_DOWN;
   }
-  // Off and the second odd code are pyrainbird's reading, not seen on a TM2 (SPEC pages 10-12).
-  if (field == Field::FREQUENCY && value > FREQ_EVEN && !this->config_.experimental) {
-    return ControlResult::REFUSED_EXPERIMENTAL;
+  if (field == Field::FREQUENCY) {
+    if (value < 0 || value > FREQ_ODD_ALT) {
+      return ControlResult::REFUSED_RANGE;
+    }
+    // Off and the second odd code are pyrainbird's reading, not seen on a TM2 (SPEC pages 10-12).
+    if (value > FREQ_EVEN && !this->config_.experimental) {
+      return ControlResult::REFUSED_EXPERIMENTAL;
+    }
   }
   ByteBuf read;
   switch (this->editor_.ask(PageChange{field, zone, program, index, value}, &read)) {

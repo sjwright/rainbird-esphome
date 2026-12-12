@@ -3,9 +3,6 @@
 esphome:
   name: rainbird-validate
   min_version: 2026.9.0
-  devices:
-    - id: front_device
-      name: Front lawn
 
 esp32:
   variant: esp32
@@ -72,7 +69,6 @@ rainbird:
     - zone: 1
       id: front_lawn
       name: Front lawn
-      device_id: front_device
       valve_switch: false
     - zone: 2
       id: back_lawn

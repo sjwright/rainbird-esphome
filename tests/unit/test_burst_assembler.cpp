@@ -243,9 +243,14 @@ TEST_CASE("a burst longer than the buffer is cut off, counted, and the next one 
     time += 208;
     level = !level;
   }
+  // A glitch arriving after overflow must not pop from the cut-off burst.
+  assembler.add_edge(time, level);
+  assembler.add_edge(time + 20, !level);
+  time += 20;
   REQUIRE(assembler.check_idle(time + 10000));
   CHECK(assembler.burst().size() == BurstAssembler::MAX_PULSES);
   CHECK(assembler.overflows() == 1);
+  CHECK(assembler.glitches() == 1);
 
   time += 20000;
   assembler.add_edge(time, true);

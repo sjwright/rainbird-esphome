@@ -3,13 +3,11 @@
 namespace esphome::rainbird {
 
 int manchester_halves(int32_t us) {
-  if (us < 0) {
-    us = -us;
-  }
-  if (us >= ONE_HALF_MIN_US && us <= ONE_HALF_MAX_US) {
+  uint32_t mag = us < 0 ? 0u - static_cast<uint32_t>(us) : static_cast<uint32_t>(us);
+  if (mag >= ONE_HALF_MIN_US && mag <= ONE_HALF_MAX_US) {
     return 1;
   }
-  if (us >= TWO_HALF_MIN_US && us <= TWO_HALF_MAX_US) {
+  if (mag >= TWO_HALF_MIN_US && mag <= TWO_HALF_MAX_US) {
     return 2;
   }
   return 0;
@@ -53,7 +51,9 @@ namespace {
 
 class Emitter {
  public:
-  explicit Emitter(Polarity polarity) : invert_(polarity == Polarity::INVERTED) {}
+  explicit Emitter(Polarity polarity, size_t reserve = 0) : invert_(polarity == Polarity::INVERTED) {
+    this->out_.reserve(reserve);
+  }
 
   void half(bool high) {
     if (this->invert_) {
@@ -94,10 +94,10 @@ class Emitter {
 }  // namespace
 
 std::vector<int32_t> manchester_encode(const uint8_t *data, size_t size, Polarity polarity, Phase phase) {
-  Emitter emitter(polarity);
   if (data == nullptr) {
-    return emitter.take();
+    return {};
   }
+  Emitter emitter(polarity, size * 16 + (phase == Phase::EXTRA_HALF ? 1 : 0));
   // The extra half is a leading high in logical polarity. Inversion flips it with the data.
   if (phase == Phase::EXTRA_HALF) {
     emitter.half(true);
@@ -143,7 +143,11 @@ ManchesterBits manchester_decode_bits(const int32_t *timings, size_t count, Pola
   if (timings == nullptr || count == 0) {
     return out;
   }
-  std::vector<uint8_t> levels;
+  // Every pulse holds at most two half-bits, so count pulses yield at most count bits.
+  out.bits.reserve(count);
+  bool skip_first = phase == Phase::EXTRA_HALF;
+  bool have_half = false;
+  uint8_t first_half = 0;
   bool stopped_on_idle = false;
   for (size_t i = 0; i < count; i++) {
     int halves = manchester_halves(timings[i]);
@@ -158,32 +162,30 @@ ManchesterBits manchester_decode_bits(const int32_t *timings, size_t count, Pola
     if (polarity == Polarity::INVERTED) {
       high = !high;
     }
+    uint8_t level = high ? 1 : 0;
     for (int h = 0; h < halves; h++) {
-      levels.push_back(high ? 1 : 0);
+      if (skip_first) {
+        skip_first = false;
+        continue;
+      }
+      if (!have_half) {
+        first_half = level;
+        have_half = true;
+        continue;
+      }
+      // A Manchester bit is a transition. Two halves at the same level are not a bit.
+      if (first_half == level) {
+        out.ended_early = true;
+        return out;
+      }
+      out.bits.push_back(first_half);
+      have_half = false;
     }
-  }
-  size_t index = 0;
-  if (phase == Phase::EXTRA_HALF) {
-    if (levels.empty()) {
-      return out;
-    }
-    index = 1;
-  }
-  while (index + 1 < levels.size()) {
-    uint8_t first = levels[index];
-    uint8_t second = levels[index + 1];
-    // A Manchester bit is a transition. Two halves at the same level are not a bit.
-    if (first == second) {
-      out.ended_early = true;
-      break;
-    }
-    out.bits.push_back(first == 1 ? 1 : 0);
-    index += 2;
   }
   // The idle swallowed the last half. The half still in hand is the first half
   // of that bit, and Manchester's other half is the opposite level.
-  if (stopped_on_idle && !out.ended_early && index + 1 == levels.size()) {
-    out.bits.push_back(levels[index] == 1 ? 1 : 0);
+  if (stopped_on_idle && !out.ended_early && have_half) {
+    out.bits.push_back(first_half);
   }
   return out;
 }

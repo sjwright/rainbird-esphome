@@ -210,7 +210,7 @@ bool LinkCore::on_frame(const uint8_t *payload, size_t size, const Reply *parsed
     // counts as a duplicate. Otherwise it would answer an identical next request (SPEC 8.5).
     uint32_t hold = 0;
     if (this->total_ms_ > this->first_copy_ms_) {
-      hold = std::max(frame_air_ms(size + REPLY_FRAME_OVERHEAD), this->total_ms_ - this->first_copy_ms_);
+      hold = std::max(frame_air_ms(encoded_frame_size(payload, size, true)), this->total_ms_ - this->first_copy_ms_);
     }
     this->ready_from_ = now_ms;
     this->ready_delay_ = hold + this->timing_.gap_ms;
