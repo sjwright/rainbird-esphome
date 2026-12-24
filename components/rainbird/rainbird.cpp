@@ -273,12 +273,21 @@ void RainbirdComponent::handle_events_() {
         break;
       case SessionEventKind::NO_REPLY:
         ESP_LOGW(TAG,
-                 "No reply to %02X. It was sent once and is not sent again: the controller may have acted on it. "
+                 "No reply to %02X. It is not sent again: the controller may have acted on it. "
                  "The next poll shows what it did.",
                  event.opcode);
         for (NoReplyTrigger *trigger : this->no_reply_triggers_) {
           trigger->trigger(event.opcode);
         }
+        break;
+      case SessionEventKind::DROPPED:
+        ESP_LOGW(TAG, "%02X was dropped: %s", event.opcode, event.reason);
+        for (NoReplyTrigger *trigger : this->no_reply_triggers_) {
+          trigger->trigger(event.opcode);
+        }
+        break;
+      case SessionEventKind::NOTICE:
+        ESP_LOGW(TAG, "%s", event.reason);
         break;
       case SessionEventKind::HANDSHAKE:
         if (event.code != 0) {
@@ -578,7 +587,7 @@ void RainbirdComponent::check_clock_() {
   uint32_t serial = this->session_->clock_serial();
   if (serial == 0 || serial == this->clock_checked_serial_)
     return;
-  if (this->session_->stage() != SessionStage::RUNNING || !this->session_->writes_permitted() ||
+  if (this->session_->stage() != SessionStage::RUNNING || !this->session_->ready_for_command() ||
       !this->session_->link().connected)
     return;
   this->clock_checked_serial_ = serial;

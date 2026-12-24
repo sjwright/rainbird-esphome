@@ -15,7 +15,7 @@ uint32_t frame_air_ms(size_t bytes) {
 LinkCore::LinkCore(const LinkTiming &timing) : timing_(timing) {}
 
 bool LinkCore::enqueue(const ByteBuf &request, Priority priority, uint32_t tag, Delivery delivery) {
-  if (request.size == 0 || request.size > MAX_PAYLOAD || this->count_ >= QUEUE_CAP) {
+  if (request.size == 0 || request.size > MAX_PAYLOAD || this->count_ >= capacity_(priority)) {
     return false;
   }
   Pending &slot = this->queue_[this->count_++];
@@ -51,15 +51,7 @@ void LinkCore::drop_queued(Priority priority) {
 }
 
 size_t LinkCore::cancel_queued(uint32_t tag) {
-  size_t kept = 0;
-  for (size_t i = 0; i < this->count_; i++) {
-    if (this->queue_[i].tag != tag) {
-      this->queue_[kept++] = this->queue_[i];
-    }
-  }
-  size_t cancelled = this->count_ - kept;
-  this->count_ = kept;
-  return cancelled;
+  return this->cancel_queued_if([tag](const ByteBuf &, uint32_t queued) { return queued == tag; });
 }
 
 bool LinkCore::take_next_(Pending *out) {
@@ -82,7 +74,7 @@ bool LinkCore::take_next_(Pending *out) {
 }
 
 bool LinkCore::push_front_(const Pending &pending) {
-  if (this->count_ >= QUEUE_CAP) {
+  if (this->count_ >= capacity_(pending.priority)) {
     return false;
   }
   for (size_t i = this->count_; i > 0; i--) {

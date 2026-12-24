@@ -396,7 +396,7 @@ KINDS = (
         "Stop watering",
         write=Write.COMMAND,
         icon="mdi:stop",
-        doc="Stops all watering.",
+        doc="Stops all watering. The hub creates one by itself: see `stop_button`.",
     ),
     EntityKind(
         KindId.ADVANCE,

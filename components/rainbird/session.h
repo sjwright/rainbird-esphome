@@ -87,10 +87,12 @@ enum class TagKind : uint8_t {
   SCHEDULE = 4,
   POLL = 5,
   RAW = 6,
-  CONTROL = 7,      // a command that may already have been acted on; sent once. The detail is its program.
-  PAGE = 8,         // one schedule edit: read, write, read back
-  HANDSHAKE = 9,    // the detail is the step: 1 for 06, 2 for 07
-  ZONE_START = 10,  // an immediate zone start (39), cancellable by zone in the detail
+  CONTROL = 7,       // a command that may already have been acted on; sent once. The detail is its program.
+  PAGE = 8,          // one schedule edit: read, write, read back
+  HANDSHAKE = 9,     // the detail is the step: 1 for 06, 2 for 07
+  ZONE_START = 10,   // an immediate zone start (39), cancellable by zone in the detail
+  STOP = 11,         // 40, from the stop button or a valve switch turned off
+  MODEL_CHECK = 12,  // 02 again: is this still the controller, and the session, that was identified?
 };
 
 // A control command. Minutes, percent and days share `value`. Clock fields are separate.
@@ -148,7 +150,9 @@ enum class SessionEventKind : uint8_t {
   PAGE_WRITE,   // a schedule page write is queued and page_write() has its bytes. Log it before it goes.
   EDIT_FAILED,  // a schedule edit stopped; `reason` says why
   HANDSHAKE,    // the handshake finished or went wrong; `reason` says which, `code` is 1 when it went wrong
-  NO_REPLY,     // a command or send_raw, `opcode`, got no reply. It went once and is not sent again.
+  NO_REPLY,     // a command or send_raw, `opcode`, got no reply. It is not sent again.
+  DROPPED,      // a command or send_raw, `opcode`, was given up on without reaching the controller; `reason` says why
+  NOTICE,       // the session was lost or could not start; `reason` says why
 };
 
 struct SessionEvent {
@@ -179,7 +183,8 @@ class Session {
   void on_frame(const uint8_t *payload, size_t size, uint32_t now_ms);
   // Experimental: any payload, never retried. Needs experimental.
   ControlResult send_raw(const uint8_t *payload, size_t size, uint32_t now_ms);
-  // One control command, sent once. A lost reply must not run it again.
+  // One control command, sent once. A lost reply must not run it again. Stop is the exception:
+  // it goes ahead of everything, cancels unsent starts, is retried, and is tried with the link down.
   ControlResult control(const Control &command, uint32_t now_ms);
   // Read the page, change the field, write it back, read it again. One page at a time on the
   // wire. Edits to one page that arrive together share its read and go out as one write; a page
@@ -212,6 +217,8 @@ class Session {
   const PageSet &pages() const { return this->config_.pages; }
   // D12: control and write commands are allowed only for an accepted model id.
   bool writes_permitted() const { return this->writes_permitted_; }
+  // And after a lost link, not until the controller has said it is still the one that was identified.
+  bool ready_for_command() const;
 
   // Changes with every complete clock reading (4C, or 10 then 12), so the caller can act once
   // per reading. 0 until the first. The values are in state(); clock_read_at() is when it arrived.
@@ -229,22 +236,33 @@ class Session {
   void push_event_(const SessionEvent &event);
   void set_stage_(SessionStage stage);
   void set_connected_(bool connected, uint32_t now_ms);
-  void identify_();  // the handshake when configured, then 02
-  void send_identify_();
-  void handle_handshake_(const Completion &done);
+  void identify_(bool heard = false);  // the handshake when configured, then 02
+  void send_identify_(bool heard);
+  void fail_identify_(bool silent, uint32_t now_ms);
+  void identify_again_(uint32_t now_ms);
+  void handle_handshake_(const Completion &done, uint32_t now_ms);
+  void reset_session_();  // forget everything learned since identification
   void restart_();
+  void lose_session_(const char *reason, uint32_t now_ms);
+  void check_model_();
+  bool accepts_(uint16_t model_id) const;
+  bool active_() const;  // identified, and not yet given up on
   void forget_state_(bool keep_zones);
   void handle_(const Completion &done, uint32_t now_ms);
   void finish_probes_(uint32_t now_ms);
   void begin_running_(uint32_t now_ms);
   bool schedule_due_(uint32_t now_ms) const;
   void read_schedule_(uint32_t now_ms, Priority priority, size_t *count);
-  void no_reply_(uint8_t opcode);
+  void report_(SessionEventKind kind, uint8_t opcode, uint8_t code = 0, const char *reason = nullptr);
+  void drop_commands_();
+  ControlResult stop_(uint32_t now_ms);
+  bool enqueue_stop_();
+  void release_stop_();
+  void drop_stop_(const char *reason);
   void retry_probes_();
   void settle_refused_probes_();
   void note_clock_reading_(uint32_t at_ms);
   bool watering_() const;
-  bool ready_for_command_() const;
   bool link_down_() const;
   ControlResult unsupported_(Capability capability) const;
   bool enqueue_command_(const ByteBuf &request, uint32_t now_ms, uint8_t detail = 0, TagKind kind = TagKind::CONTROL);
@@ -266,8 +284,23 @@ class Session {
   SessionStage stage_{SessionStage::IDLE};
 
   bool writes_permitted_{false};
+  uint16_t session_model_{0};        // the model id identification found
+  bool model_confirmed_{false};      // false from a lost link until 02 names the same model again
+  bool model_check_pending_{false};  // a MODEL_CHECK is queued or in flight
+  bool model_check_wanted_{false};   // a refusal that 02 has not explained yet
+  bool lost_before_{false};          // identify_again_() has run, at lost_at_
+  uint32_t lost_at_{0};
+  // The last identified controller takes commands. Unlike writes_permitted_ it outlives a lost
+  // session, so a stop can still be tried.
+  bool stop_permitted_{false};
+  // A stop asked for during the handshake, or refused as unsupported, which a lost session
+  // explains. Sent to the next session, unless that takes too long.
+  bool stop_held_{false};
+  uint32_t stop_asked_at_{0};
   // A sent start can have taken effect before 3F reports it, even if its ACK was lost.
   bool unconfirmed_starts_[STATE_ZONES]{};
+  // Running when the state was last forgotten, which is what the valve switches still show.
+  bool last_running_[STATE_ZONES]{};
   size_t probes_pending_{0};
   bool probe_answered_{false};  // some 04 got an 84 reply
   bool probe_refused_{false};   // some 04 got a NAK
@@ -275,7 +308,7 @@ class Session {
   uint8_t probes_refused_{0};  // one bit per capability: probes NAKed and not yet settled
   uint32_t handshake_challenge_{0};
   uint32_t handshake_count_{0};  // challenges made without config_.random
-  bool probe_retry_{false};      // the next slow-group cycle asks the unanswered probes again
+  bool probe_retry_{false};      // the next slow-group cycle asks again for what startup did not get
   bool date_after_time_{false};  // a clock set: the date goes once the time is acknowledged
   PackedDate date_to_set_{};
   size_t schedule_pending_{0};
@@ -298,7 +331,8 @@ class Session {
   bool time_pending_{false};  // a 10 reply waiting for its 12
   uint32_t time_at_{0};
 
-  static constexpr size_t EVENT_CAP = 8;
+  // Room for a DROPPED for every queued command, and what comes with it.
+  static constexpr size_t EVENT_CAP = LinkCore::QUEUE_CAP + 8;
   SessionEvent events_[EVENT_CAP]{};
   size_t event_count_{0};
 

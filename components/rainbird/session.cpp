@@ -43,6 +43,24 @@ uint8_t tag_detail(uint32_t value) { return static_cast<uint8_t>(value & 0xFF); 
 constexpr uint8_t OPCODE_SET_WATER_BUDGET = 0x31;
 constexpr uint8_t OPCODE_SET_TIME = 0x11;
 
+// How long a stop waits for a controller that refuses it, or has not identified itself yet. Any
+// later and it could end watering that began after it was asked for.
+constexpr uint32_t STOP_HOLD_MS = 120000;
+
+// Every request that starts watering or moves it on. A stop cancels the ones not yet sent.
+bool starts_watering(uint8_t opcode) {
+  switch (opcode) {
+    case 0x38:  // run program
+    case 0x39:  // run zone
+    case 0x3A:  // test zones
+    case 0x42:  // advance
+    case 0x4B:  // queue zone
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 const char *control_result_text(ControlResult result) {
@@ -106,6 +124,18 @@ void Session::set_stage_(SessionStage stage) {
   event.kind = SessionEventKind::STAGE;
   event.stage = stage;
   this->push_event_(event);
+  if (stage == SessionStage::PROBE) {
+    this->release_stop_();
+  }
+}
+
+void Session::report_(SessionEventKind kind, uint8_t opcode, uint8_t code, const char *reason) {
+  SessionEvent event;
+  event.kind = kind;
+  event.opcode = opcode;
+  event.code = code;
+  event.reason = reason;
+  this->push_event_(event);
 }
 
 bool Session::enqueue_(const ByteBuf &request, Priority priority, TagKind kind, uint8_t detail, Delivery delivery) {
@@ -133,9 +163,11 @@ void Session::start(uint32_t now_ms) {
   this->identify_();
 }
 
-void Session::identify_() {
+// `heard`: the controller has just answered something, so a lost frame is worth a retry even though
+// the link counts as down. Otherwise a link that is down gets one try a poll.
+void Session::identify_(bool heard) {
   if (!this->config_.handshake) {
-    this->send_identify_();
+    this->send_identify_(heard);
     return;
   }
   // A fresh challenge each attempt. Zero is avoided: T() maps it to FFFFFFFF.
@@ -147,7 +179,7 @@ void Session::identify_() {
     challenge = 1;
   }
   this->handshake_challenge_ = challenge;
-  Delivery delivery = this->link_down_() ? Delivery::NO_RETRY : Delivery::NORMAL;
+  Delivery delivery = this->link_down_() && !heard ? Delivery::NO_RETRY : Delivery::NORMAL;
   if (!this->enqueue_(request_handshake(challenge), Priority::FOLLOW_UP, TagKind::HANDSHAKE, 1, delivery)) {
     this->set_stage_(SessionStage::IDLE);
     return;
@@ -155,8 +187,8 @@ void Session::identify_() {
   this->set_stage_(SessionStage::HANDSHAKE);
 }
 
-void Session::send_identify_() {
-  Delivery delivery = this->link_down_() ? Delivery::NO_RETRY : Delivery::NORMAL;
+void Session::send_identify_(bool heard) {
+  Delivery delivery = this->link_down_() && !heard ? Delivery::NO_RETRY : Delivery::NORMAL;
   if (!this->enqueue_(request_model(), Priority::FOLLOW_UP, TagKind::IDENTIFY, 0, delivery)) {
     this->set_stage_(SessionStage::IDLE);
     return;
@@ -164,12 +196,23 @@ void Session::send_identify_() {
   this->set_stage_(SessionStage::IDENTIFY);
 }
 
-void Session::handle_handshake_(const Completion &done) {
+// Not identified this time. The next poll starts again.
+void Session::fail_identify_(bool silent, uint32_t now_ms) {
+  this->set_stage_(SessionStage::IDLE);
+  // Answering is not enough: a controller that refuses the session shows nothing and takes no command.
+  this->set_connected_(false, now_ms);
+  if (silent) {
+    // The fault may be in the replies alone, so a stop is tried. One that was refused is not: it
+    // waits for a session.
+    this->release_stop_();
+  }
+}
+
+void Session::handle_handshake_(const Completion &done, uint32_t now_ms) {
   SessionEvent event;
   event.kind = SessionEventKind::HANDSHAKE;
   if (done.outcome == Outcome::FAILED) {
-    // Nothing answered. Like a silent 02: wait for the next poll, then start again.
-    this->set_stage_(SessionStage::IDLE);
+    this->fail_identify_(true, now_ms);
     return;
   }
   if (tag_detail(done.tag) == 1) {
@@ -189,22 +232,68 @@ void Session::handle_handshake_(const Completion &done) {
     // A NAK or any other answer: this controller has no handshake. Identify as before.
     event.reason = "the controller does not use one";
     this->push_event_(event);
-    this->send_identify_();
+    this->send_identify_(true);
     return;
   }
   if (done.outcome == Outcome::NAK) {
     event.code = 1;
     event.reason = "the controller refused our answer";
     this->push_event_(event);
-    this->set_stage_(SessionStage::IDLE);
+    this->fail_identify_(false, now_ms);
     return;
   }
   event.reason = done.reply.kind == ReplyKind::HANDSHAKE_DONE ? "complete" : "complete (no 87)";
   this->push_event_(event);
-  this->send_identify_();
+  this->send_identify_(true);
+}
+
+bool Session::active_() const {
+  return this->stage_ == SessionStage::PROBE || this->stage_ == SessionStage::SCHEDULE ||
+         this->stage_ == SessionStage::RUNNING;
+}
+
+bool Session::accepts_(uint16_t model_id) const {
+  const std::vector<uint16_t> &extra = this->config_.accept_ids;
+  return this->model_.accepts(model_id) || std::find(extra.begin(), extra.end(), model_id) != extra.end();
+}
+
+// Asked until 02 answers one way or the other: poll() repeats a check that timed out.
+void Session::check_model_() {
+  this->model_check_wanted_ = true;
+  if (!this->model_check_pending_) {
+    this->model_check_pending_ = this->enqueue_(request_model(), Priority::FOLLOW_UP, TagKind::MODEL_CHECK);
+  }
+}
+
+void Session::lose_session_(const char *reason, uint32_t now_ms) {
+  this->report_(SessionEventKind::NOTICE, 0, 0, reason);
+  this->reset_session_();
+  if (!this->stop_permitted_) {
+    this->drop_stop_("the controller that answered is not a model that takes commands");
+  }
+  this->set_stage_(SessionStage::IDLE);
+  // Nothing shown is known any more, exactly as after silence.
+  this->set_connected_(false, now_ms);
+  this->identify_again_(now_ms);
+}
+
+// At once, but only once per poll interval: a controller that keeps losing its session must not
+// keep the link busy with handshakes. The next poll identifies it otherwise.
+void Session::identify_again_(uint32_t now_ms) {
+  if (this->lost_before_ && !elapsed(now_ms, this->lost_at_, this->config_.update_interval_ms)) {
+    return;
+  }
+  this->lost_before_ = true;
+  this->lost_at_ = now_ms;
+  this->identify_(true);
 }
 
 void Session::restart_() {
+  this->reset_session_();
+  this->identify_();
+}
+
+void Session::reset_session_() {
   // What was learned at startup belongs to the controller that answered then, and so does
   // its state: a command after this is decided on what the new controller reports.
   this->editor_.drop_waiting();
@@ -214,6 +303,9 @@ void Session::restart_() {
   this->forget_state_(false);
   this->identity_ = Identity{};
   this->time_pending_ = false;
+  // A stop not sent yet still has to reach the controller, but only a new session will take it.
+  this->stop_held_ |= this->link_.cancel_queued(tag(TagKind::STOP, 0)) > 0;
+  this->drop_commands_();
   this->link_.drop_queued(Priority::POLL);
   this->link_.drop_queued(Priority::FOLLOW_UP);
   this->caps_ = Capabilities{};
@@ -227,7 +319,11 @@ void Session::restart_() {
   this->hold_ = false;
   this->poll_count_ = 0;
   this->down_probe_index_ = 0;
-  this->identify_();
+  this->probes_pending_ = 0;
+  this->schedule_pending_ = 0;
+  this->model_confirmed_ = false;
+  this->model_check_pending_ = false;
+  this->model_check_wanted_ = false;
 }
 
 ControlResult Session::refresh(uint32_t now_ms) {
@@ -252,6 +348,12 @@ void Session::poll(uint32_t now_ms) {
   // Cleared once it runs out, so a hold from weeks ago cannot come back when millis() wraps.
   if (this->hold_ && elapsed(now_ms, this->hold_from_, this->config_.fast_hold_ms)) {
     this->hold_ = false;
+  }
+  if (this->lost_before_ && elapsed(now_ms, this->lost_at_, this->config_.update_interval_ms)) {
+    this->lost_before_ = false;
+  }
+  if (this->stop_held_ && elapsed(now_ms, this->stop_asked_at_, STOP_HOLD_MS)) {
+    this->drop_stop_("the controller refused it, and no new session began in time");
   }
   switch (this->stage_) {
     case SessionStage::PASSIVE:
@@ -294,6 +396,9 @@ void Session::poll(uint32_t now_ms) {
     this->down_probe_index_++;
     this->enqueue_(probe, Priority::POLL, TagKind::POLL, 0, Delivery::NO_RETRY);
     return;
+  }
+  if (!this->model_confirmed_ || this->model_check_wanted_) {
+    this->check_model_();
   }
   RequestList list;
   this->model_.short_poll(this->caps_, this->config_.used, &list);
@@ -387,6 +492,7 @@ void Session::on_frame(const uint8_t *payload, size_t size, uint32_t now_ms) {
       case ReplyKind::ACTIVE:
         if (reply.stations.page == 0) {
           std::fill_n(this->unconfirmed_starts_, STATE_ZONES, false);
+          std::fill_n(this->last_running_, STATE_ZONES, false);
         }
         break;
       case ReplyKind::MODEL:
@@ -458,7 +564,18 @@ ControlResult Session::send_raw(const uint8_t *payload, size_t size, uint32_t no
 }
 
 void Session::retry_probes_() {
-  // A probe that timed out says nothing about the command, so it is asked again, once.
+  // Whatever startup asked and got no answer to is asked again, once. 03 00 matters most: without
+  // it, a zone the controller does not have is not refused.
+  if (!this->state_.available[0].has_value()) {
+    this->enqueue_(request_stations(0), Priority::POLL, TagKind::INFO);
+  }
+  if (!this->identity_.firmware_known) {
+    this->enqueue_(request_firmware(), Priority::POLL, TagKind::INFO);
+  }
+  if (!this->identity_.serial_known) {
+    this->enqueue_(request_serial(), Priority::POLL, TagKind::INFO);
+  }
+  // A probe that timed out says nothing about the command.
   for (uint8_t command : CAPABILITY_OPCODES) {
     if (!this->caps_.known(command)) {
       this->enqueue_(request_support(command), Priority::POLL, TagKind::PROBE, command);
@@ -476,14 +593,25 @@ void Session::set_connected_(bool connected, uint32_t now_ms) {
   }
   this->revision_++;
   this->down_probe_index_ = 0;
+  // Startup stops here too: the rest of its reads would each go out three times to nobody.
+  bool starting = !connected && (this->stage_ == SessionStage::PROBE || this->stage_ == SessionStage::SCHEDULE);
   if (!connected) {
     this->down_since_ = now_ms;
     // Commands do not outlive a disconnect: one queued now could run minutes later, or on
     // a different controller. The edit loses its next step with them.
-    this->link_.drop_queued(Priority::USER);
+    // A stop does: it is safe whenever it arrives, and the fault may be in the replies alone.
+    this->drop_commands_();
     this->link_.drop_queued(Priority::POLL);
-    if (this->stage_ == SessionStage::RUNNING) {
+    if (this->active_()) {
       this->link_.drop_queued(Priority::FOLLOW_UP);
+      this->model_check_pending_ = this->link_.in_flight(tag(TagKind::MODEL_CHECK, 0));
+    }
+    // Whatever answers next may be another controller, or this one with its session gone.
+    this->model_confirmed_ = false;
+    if (starting) {
+      this->probes_pending_ = 0;
+      this->schedule_pending_ = 0;
+      this->schedule_read_once_ = true;  // so the pages are read when the controller answers
     }
     this->date_after_time_ = false;  // its time was dropped with the other commands
     this->editor_.drop_waiting();    // and so are the edits waiting behind the one in flight
@@ -498,6 +626,11 @@ void Session::set_connected_(bool connected, uint32_t now_ms) {
   SessionEvent event;
   event.kind = connected ? SessionEventKind::LINK_UP : SessionEventKind::LINK_DOWN;
   this->push_event_(event);
+  if (starting) {
+    // Down like any other running session: one probe a poll, and what startup missed is read later.
+    this->begin_running_(now_ms);
+    return;
+  }
   if (connected && was_down && this->stage_ == SessionStage::RUNNING) {
     // Everything was forgotten when the link went down; read it all again now, slow group included.
     // Defer capability retries until the next slow group (as begin_running_() does) so probes a
@@ -506,10 +639,18 @@ void Session::set_connected_(bool connected, uint32_t now_ms) {
     this->poll_count_ = 0;
     this->poll(now_ms);
     this->probe_retry_ = true;
+    if (!this->state_.available[0].has_value()) {
+      // Lost in the middle of startup. Not left to the retry: until this is read, a start of a zone
+      // the controller does not have is not refused. One request cannot take the link down again.
+      this->enqueue_(request_stations(0), Priority::FOLLOW_UP, TagKind::INFO);
+    }
   }
 }
 
 void Session::forget_state_(bool keep_zones) {
+  for (size_t i = 0; i < STATE_ZONES; i++) {
+    this->last_running_[i] = this->state_.running[i].value_or(this->last_running_[i]) || this->unconfirmed_starts_[i];
+  }
   ControllerState fresh;
   // The count only ever moves on, so whoever watches it never sees an old number come round again.
   fresh.remaining_readings = this->state_.remaining_readings + 1;
@@ -525,6 +666,44 @@ void Session::forget_state_(bool keep_zones) {
 }
 
 void Session::handle_(const Completion &done, uint32_t now_ms) {
+  const TagKind kind = tag_kind(done.tag);
+  if (kind == TagKind::MODEL_CHECK) {
+    this->model_check_pending_ = false;
+  }
+  const bool unsupported = done.outcome == Outcome::NAK && nak_is_unsupported(done.reply.nak.code);
+  const bool active = this->active_();
+  if (kind == TagKind::STOP && unsupported) {
+    // Kept until it is known whether this controller refuses 40, or refuses everything.
+    this->stop_held_ = true;
+    if (this->stage_ == SessionStage::IDLE) {
+      this->report_(SessionEventKind::NAK, done.opcode, done.reply.nak.code);
+      this->identify_again_(now_ms);
+      return;
+    }
+  }
+  if (active) {
+    // A controller that has restarted refuses everything as "not supported" until the handshake is
+    // done again (SPEC 5.0). Every controller answers 02, so a refused 02 settles it. With the link
+    // down nothing is known to be lost by starting again, so any such refusal will do.
+    if (unsupported && (kind == TagKind::MODEL_CHECK || this->link_down_())) {
+      this->report_(SessionEventKind::NAK, done.opcode, done.reply.nak.code);
+      this->lose_session_("the controller refuses every request: it has restarted, or dropped the session", now_ms);
+      return;
+    }
+    if (done.outcome == Outcome::REPLY && done.reply.kind == ReplyKind::MODEL) {
+      if (done.reply.model.model_id != this->session_model_) {
+        this->stop_permitted_ = this->accepts_(done.reply.model.model_id);
+        this->lose_session_("a different controller model answered", now_ms);
+        return;
+      }
+      this->model_confirmed_ = true;
+      this->model_check_wanted_ = false;
+    }
+    if (done.outcome == Outcome::REPLY) {
+      // The session is there after all, so a stop it refused was refused for good.
+      this->stop_held_ = false;
+    }
+  }
   if (done.outcome == Outcome::FAILED) {
     // A controller that has never answered is down at the first request that fails, retries
     // included: that is a wiring fault to report now, not three polls later. One that has
@@ -533,7 +712,12 @@ void Session::handle_(const Completion &done, uint32_t now_ms) {
       this->set_connected_(false, now_ms);
     }
   } else {
-    this->set_connected_(true, now_ms);
+    // Until it is identified, an answer is not a connection: a controller without a session answers
+    // every request, with a refusal.
+    if (active || this->stage_ == SessionStage::MANUAL ||
+        (kind == TagKind::IDENTIFY && done.outcome == Outcome::REPLY && done.reply.kind == ReplyKind::MODEL)) {
+      this->set_connected_(true, now_ms);
+    }
     if (!this->link_status_.response_known || this->link_status_.response_ms != done.response_ms) {
       this->revision_++;
     }
@@ -541,32 +725,35 @@ void Session::handle_(const Completion &done, uint32_t now_ms) {
     this->link_status_.response_ms = done.response_ms;
   }
   if (done.outcome == Outcome::NAK) {
-    SessionEvent event;
-    event.kind = SessionEventKind::NAK;
-    event.opcode = done.opcode;
-    event.code = done.reply.nak.code;
-    this->push_event_(event);
-    // NAK bit 0 is "command not supported" (SPEC 3.3). Drop that capability.
-    if (nak_is_unsupported(done.reply.nak.code)) {
+    this->report_(SessionEventKind::NAK, done.opcode, done.reply.nak.code);
+    // NAK bit 0 is "command not supported" (SPEC 3.3). Drop that capability, and ask 02 whether
+    // it is only the command, or the session.
+    if (unsupported) {
       this->caps_.set(done.opcode, false);
+      if (this->active_()) {
+        this->check_model_();
+      }
     }
   }
 
-  switch (tag_kind(done.tag)) {
+  switch (kind) {
     case TagKind::HANDSHAKE:
-      this->handle_handshake_(done);
+      this->handle_handshake_(done, now_ms);
       return;
     case TagKind::IDENTIFY:
-      if (done.outcome == Outcome::FAILED) {
-        this->set_stage_(SessionStage::IDLE);
+      if (done.outcome != Outcome::REPLY || done.reply.kind != ReplyKind::MODEL) {
+        // Silence or a refusal. Nothing else is worth asking a controller that will not name
+        // itself; the next poll starts again.
+        if (done.outcome == Outcome::NAK) {
+          this->report_(SessionEventKind::NOTICE, 0, 0, "the controller refused to identify itself");
+        }
+        this->fail_identify_(done.outcome == Outcome::FAILED, now_ms);
         return;
       }
-      if (done.outcome == Outcome::REPLY && done.reply.kind == ReplyKind::MODEL) {
-        uint16_t id = done.reply.model.model_id;
-        bool extra = std::find(this->config_.accept_ids.begin(), this->config_.accept_ids.end(), id) !=
-                     this->config_.accept_ids.end();
-        this->writes_permitted_ = this->model_.accepts(id) || extra;
-      }
+      this->session_model_ = done.reply.model.model_id;
+      this->model_confirmed_ = true;
+      this->writes_permitted_ = this->accepts_(this->session_model_);
+      this->stop_permitted_ = this->writes_permitted_;
       this->set_stage_(SessionStage::PROBE);
       this->enqueue_(request_firmware(), Priority::FOLLOW_UP, TagKind::INFO);
       this->enqueue_(request_serial(), Priority::FOLLOW_UP, TagKind::INFO);
@@ -612,21 +799,25 @@ void Session::handle_(const Completion &done, uint32_t now_ms) {
       return;
     case TagKind::INFO:
     case TagKind::POLL:
+    case TagKind::MODEL_CHECK:
       return;
     case TagKind::RAW:
       if (done.outcome == Outcome::FAILED) {
-        this->no_reply_(done.opcode);
+        this->report_(SessionEventKind::NO_REPLY, done.opcode);
       }
       return;
     case TagKind::ZONE_START:
-      if (done.outcome != Outcome::NAK && !this->link_down_()) {
-        this->unconfirmed_starts_[tag_detail(done.tag) - 1] = true;
+      if (done.outcome != Outcome::NAK) {
+        // Its own timeout may have just taken the link down, and the state with it.
+        bool *started = this->link_down_() ? this->last_running_ : this->unconfirmed_starts_;
+        started[tag_detail(done.tag) - 1] = true;
       }
       [[fallthrough]];
     case TagKind::CONTROL:
-      // Reported, because nothing else says so: the command went once and nobody answered.
+    case TagKind::STOP:
+      // Reported, because nothing else says so: the command went out and nobody answered.
       if (done.outcome == Outcome::FAILED) {
-        this->no_reply_(done.opcode);
+        this->report_(SessionEventKind::NO_REPLY, done.opcode);
       }
       if (done.opcode == OPCODE_SET_TIME && this->date_after_time_) {
         // A time the controller did not take, or may not have, is not followed by its date:
@@ -637,7 +828,8 @@ void Session::handle_(const Completion &done, uint32_t now_ms) {
         }
       }
       // The short poll runs only after an ack. A NAK is the answer; sending the command again is not.
-      if (done.outcome == Outcome::REPLY) {
+      // Before identification there is no poll plan; that reads everything itself.
+      if (done.outcome == Outcome::REPLY && this->active_()) {
         this->follow_up_(now_ms);
         // The new seasonal adjust would otherwise show only after the next slow poll. The tag holds the program.
         if (done.opcode == OPCODE_SET_WATER_BUDGET) {
@@ -651,11 +843,68 @@ void Session::handle_(const Completion &done, uint32_t now_ms) {
   }
 }
 
-void Session::no_reply_(uint8_t opcode) {
-  SessionEvent event;
-  event.kind = SessionEventKind::NO_REPLY;
-  event.opcode = opcode;
-  this->push_event_(event);
+// Every unsent command, page request and send_raw. Each was accepted, so each is reported; an
+// edit is reported by fail_edit_() instead.
+void Session::drop_commands_() {
+  this->link_.cancel_queued_if([this](const ByteBuf &request, uint32_t queued) {
+    switch (tag_kind(queued)) {
+      case TagKind::RAW:
+      case TagKind::CONTROL:
+      case TagKind::ZONE_START:
+        this->report_(SessionEventKind::DROPPED, request.data[0], 0, "the controller stopped answering first");
+        return true;
+      case TagKind::PAGE:
+        return true;
+      default:
+        return false;
+    }
+  });
+}
+
+bool Session::enqueue_stop_() {
+  // One waiting is enough. The one in flight, if any, stays: this one follows it.
+  this->link_.cancel_queued(tag(TagKind::STOP, 0));
+  // Retried, unlike the other commands: stopping twice does no harm, and a stop that was lost does.
+  return this->enqueue_(request_stop(), Priority::STOP, TagKind::STOP);
+}
+
+void Session::release_stop_() {
+  if (!this->stop_held_) {
+    return;
+  }
+  if (!this->stop_permitted_) {
+    this->drop_stop_("the controller that answered is not a model that takes commands");
+    return;
+  }
+  if (!this->enqueue_stop_()) {
+    this->drop_stop_("the link could not take it");
+    return;
+  }
+  this->stop_held_ = false;
+}
+
+void Session::drop_stop_(const char *reason) {
+  if (this->stop_held_) {
+    this->stop_held_ = false;
+    this->report_(SessionEventKind::DROPPED, request_stop().data[0], 0, reason);
+  }
+}
+
+ControlResult Session::stop_(uint32_t now_ms) {
+  if (!this->stop_permitted_) {
+    return ControlResult::REFUSED_NOT_READY;
+  }
+  // It overtakes what is queued, so a start still waiting would run after it.
+  this->link_.cancel_queued_if([](const ByteBuf &request, uint32_t) { return starts_watering(request.data[0]); });
+  this->hold_ = true;
+  this->hold_from_ = now_ms;
+  this->stop_asked_at_ = now_ms;
+  if (this->stage_ == SessionStage::HANDSHAKE || this->stage_ == SessionStage::IDENTIFY) {
+    // Between the challenge and the answer it would only be refused, and might spoil the exchange.
+    this->stop_held_ = true;
+    return ControlResult::QUEUED;
+  }
+  return this->enqueue_stop_() ? ControlResult::QUEUED : ControlResult::REFUSED_BUSY;
 }
 
 void Session::settle_refused_probes_() {
@@ -711,12 +960,12 @@ ControlResult Session::unsupported_(Capability capability) const {
 
 bool Session::link_down_() const { return this->link_status_.connected_known && !this->link_status_.connected; }
 
-bool Session::ready_for_command_() const {
+bool Session::ready_for_command() const {
   if (!this->writes_permitted_) {
     return false;
   }
-  return this->stage_ == SessionStage::PROBE || this->stage_ == SessionStage::SCHEDULE ||
-         this->stage_ == SessionStage::RUNNING;
+  // After a lost link, not until the controller has said it is still the one that was identified.
+  return this->active_() && this->model_confirmed_;
 }
 
 bool Session::enqueue_command_(const ByteBuf &request, uint32_t now_ms, uint8_t detail, TagKind kind) {
@@ -772,10 +1021,23 @@ bool Session::next_queued_zone_(uint8_t skip, uint8_t *zone) const {
 }
 
 ControlResult Session::control(const Control &command, uint32_t now_ms) {
+  // The fault may be in the replies alone, so a stop is tried even when nothing answers. A valve
+  // switch still shows what was last read; turning off one that shows on is the same request.
+  if (command.op == ControlOp::STOP) {
+    return this->stop_(now_ms);
+  }
+  // So is one last known to be running whose state has not been read again: 42 needs to know.
+  if (command.op == ControlOp::VALVE_OFF && command.zone >= 1 && command.zone <= STATE_ZONES) {
+    const std::optional<bool> &running = this->state_.running[command.zone - 1];
+    bool ready = !this->link_down_() && this->ready_for_command();
+    if ((!ready || !running.has_value()) && running.value_or(this->last_running_[command.zone - 1])) {
+      return this->stop_(now_ms);
+    }
+  }
   if (this->link_down_()) {
     return ControlResult::REFUSED_LINK_DOWN;
   }
-  if (!this->ready_for_command_()) {
+  if (!this->ready_for_command()) {
     return ControlResult::REFUSED_NOT_READY;
   }
   const ModelLimits &limits = this->model_.limits();
@@ -815,8 +1077,7 @@ ControlResult Session::control(const Control &command, uint32_t now_ms) {
       // Cancel intent separately from reported state. An unsent start needs no stop; one
       // already on the wire may be watering before its first status reading arrives.
       if (this->unconfirmed_starts_[command.zone - 1] || this->link_.in_flight(start_tag)) {
-        request = request_stop();
-        break;
+        return this->stop_(now_ms);
       }
       if (!at(this->state_.running, command.zone - 1).value_or(false)) {
         if (cancelled > 0) {
@@ -835,12 +1096,13 @@ ControlResult Session::control(const Control &command, uint32_t now_ms) {
         if (!this->state_.queue.has_value()) {
           return ControlResult::REFUSED_NOT_READY;
         }
-        // Nothing else queued: stopping is turning this zone off.
-        request = this->next_queued_zone_(command.zone, &next) ? request_advance(next) : request_stop();
-      } else {
-        request = request_stop();
+        if (this->next_queued_zone_(command.zone, &next)) {
+          request = request_advance(next);
+          break;
+        }
       }
-      break;
+      // Nothing else queued, or no way to move on: stopping is turning this zone off.
+      return this->stop_(now_ms);
     }
     case ControlOp::RUN_PROGRAM:
       if (command.program >= programs) {
@@ -848,8 +1110,7 @@ ControlResult Session::control(const Control &command, uint32_t now_ms) {
       }
       request = request_run_program(command.program);
       break;
-    case ControlOp::STOP:
-      request = request_stop();
+    case ControlOp::STOP:  // handled above
       break;
     case ControlOp::ADVANCE: {
       if (!this->config_.experimental) {
@@ -969,6 +1230,9 @@ ControlResult Session::edit_schedule(Field field, uint8_t zone, uint8_t program,
   if (this->link_down_()) {
     return ControlResult::REFUSED_LINK_DOWN;
   }
+  if (!this->ready_for_command()) {
+    return ControlResult::REFUSED_NOT_READY;
+  }
   if (field == Field::FREQUENCY) {
     if (value < 0 || value > FREQ_ODD_ALT) {
       return ControlResult::REFUSED_RANGE;
@@ -1041,6 +1305,10 @@ void Session::handle_page_(const Completion &done) {
 }
 
 uint32_t Session::desired_interval(uint32_t now_ms) const {
+  if (this->stop_held_) {
+    // Each poll is another try at a session that will take it.
+    return std::min(this->config_.fast_interval_ms, this->config_.update_interval_ms);
+  }
   // With the link down, the watering values are the last ones read and may never change again.
   if (this->stage_ != SessionStage::RUNNING || this->link_down_()) {
     return this->config_.update_interval_ms;

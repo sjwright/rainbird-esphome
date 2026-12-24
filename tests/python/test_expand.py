@@ -2,7 +2,7 @@ import pytest
 
 from rainbird.entity_kinds import EntityKind, FanOut, Scope
 from rainbird.errors import ConfigError
-from rainbird.expand import expand, fill_name
+from rainbird.expand import expand, fill_name, stop_button
 from rainbird.models import resolve_model
 
 HUB = "rainbird_controller"
@@ -310,3 +310,18 @@ def test_resolve_model():
         resolve_model("ESP-ME")
     with pytest.raises(ConfigError, match="Unknown model"):
         resolve_model("ESP-NOPE")
+
+
+def test_stop_button_comes_with_anything_that_can_water():
+    entities = run().entities
+    stop = stop_button(HUB, None, entities)
+    assert stop.id == f"{HUB}_stop_button"
+    assert stop.name == "Stop watering"
+    assert stop_button(HUB, False, entities) is None
+    # Nothing here can start watering, so nothing needs stopping unless it is asked for.
+    assert stop_button(HUB, None, run(zones=[], programs=[]).entities) is None
+    assert stop_button(HUB, True, ()).name == "Stop watering"
+    assert stop_button(HUB, "Halt", entities).name == "Halt"
+    custom = stop_button(HUB, {"id": "halt", "icon": "mdi:hand"}, entities, name="Stop (east)")
+    assert (custom.id, custom.name) == ("halt", "Stop (east)")
+    assert custom.options["icon"] == "mdi:hand"

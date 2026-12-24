@@ -16,7 +16,15 @@ from esphome.components.remote_base import (
     RemoteTransmitterBase,
 )
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, CONF_MODEL, CONF_NAME, CONF_TIME_ID, CONF_TRIGGER_ID
+from esphome.const import (
+    CONF_ID,
+    CONF_MODEL,
+    CONF_NAME,
+    CONF_PLATFORM,
+    CONF_TIME_ID,
+    CONF_TRIGGER_ID,
+)
+from esphome.core import CORE
 
 from .classes import (
     FrameTrigger,
@@ -43,8 +51,10 @@ from .const import (
     CONF_PROGRAM,
     CONF_PROGRAM_DEFAULTS,
     CONF_PROGRAMS,
+    CONF_RAINBIRD_ID,
     CONF_REFRESH_INTERVAL,
     CONF_SCHEDULE,
+    CONF_STOP_BUTTON,
     CONF_VALVE_SWITCH_MODE,
     CONF_ZONE,
     CONF_ZONE_DEFAULTS,
@@ -53,9 +63,10 @@ from .const import (
     GENERATED_INDEX,
     GENERATED_KIND,
 )
+from .entity_kinds import KINDS_BY_ID, KindId
 from .entity_schema import entity_schema
 from .errors import ConfigError
-from .expand import expand
+from .expand import expand, stop_button
 from .models import ESP_TM2, resolve_model
 
 
@@ -134,21 +145,63 @@ PROGRAM_DECL_SCHEMA = cv.Schema(
 )
 
 
-def _assign_hub_id(config) -> str:
-    """Omitted hub ids are ``rainbird``, then ``rainbird_2``.
+def _assign_hub_id(config) -> tuple[str, str]:
+    """The hub's id, and the prefix of the ids generated for it.
 
-    Zone and program ids are ``<hub id>_zone<N>``. Those strings are config
-    API, so they stay on a fixed prefix instead of ESPHome's type name.
+    They are the same, except for a first hub with no id: ``rainbird_hub`` and ``rainbird``.
+    An id becomes a global C++ variable, and one named ``rainbird`` clashes with this
+    component's namespace, so the firmware does not compile. Generated ids like
+    ``rainbird_zone1`` are config API, so they keep the shorter prefix.
     """
     ident = config[CONF_ID]
     if ident.id is not None:
-        return ident.id
+        return ident.id, ident.id
     from esphome.config import path_context
 
     path = path_context.get()
     index = path[-1] if path and isinstance(path[-1], int) else 0
-    ident.id = "rainbird" if index == 0 else f"rainbird_{index + 1}"
-    return ident.id
+    if index == 0:
+        ident.id = "rainbird_hub"
+        return ident.id, "rainbird"
+    ident.id = f"rainbird_{index + 1}"
+    return ident.id, ident.id
+
+
+def _has_own_stop(hub_id: str) -> bool:
+    """Whether the config has a hand-written stop button for this hub.
+
+    Read from the raw config, because platforms are validated in the order the file has them:
+    ``button:`` may come later. If it came first, which a package makes it do, validation has
+    already put an ID in each entry, without a name where the entry has none. An entry that
+    names no hub may be this one's, so it counts.
+    """
+
+    def names_this_hub(entry) -> bool:
+        ref = entry.get(CONF_RAINBIRD_ID)
+        ref = getattr(ref, "id", ref)
+        return ref is None or str(ref) == hub_id
+
+    entries = (CORE.raw_config or {}).get("button") or []
+    if isinstance(entries, dict):
+        entries = [entries]
+    return any(
+        isinstance(entry, dict)
+        and entry.get(CONF_PLATFORM) == "rainbird"
+        and KINDS_BY_ID[int(KindId.STOP)].key in entry
+        and names_this_hub(entry)
+        for entry in entries
+    )
+
+
+def _stop_button(config, hub_id: str, id_prefix: str, entities):
+    value = config.pop(CONF_STOP_BUTTON, None)
+    if value is None and (config[CONF_LISTEN_ONLY] or _has_own_stop(hub_id)):
+        return None
+    # Two hubs on one device cannot both have a "Stop watering".
+    hubs = (CORE.raw_config or {}).get("rainbird")
+    several = isinstance(hubs, list) and len(hubs) > 1
+    name = f"{KINDS_BY_ID[int(KindId.STOP)].default_name} ({hub_id})" if several else None
+    return stop_button(id_prefix, value, entities, name=name)
 
 
 def _apply_wire_ids(config):
@@ -171,12 +224,12 @@ def _validate(config):
     if CONF_SCHEDULE not in config:
         config[CONF_SCHEDULE] = SCHEDULE_SCHEMA({})
 
-    hub_id = _assign_hub_id(config)
+    hub_id, id_prefix = _assign_hub_id(config)
     try:
         model = resolve_model(config[CONF_MODEL])
         expansion = expand(
             model,
-            hub_id,
+            id_prefix,
             zones=config.get(CONF_ZONES),
             programs=config.get(CONF_PROGRAMS),
             zone_defaults=config.get(CONF_ZONE_DEFAULTS),
@@ -184,6 +237,7 @@ def _validate(config):
             zone_defaults_set=CONF_ZONE_DEFAULTS in config,
             program_defaults_set=CONF_PROGRAM_DEFAULTS in config,
         )
+        stop = _stop_button(config, hub_id, id_prefix, expansion.entities)
     except ConfigError as err:
         raise cv.Invalid(err.message) from err
 
@@ -213,7 +267,7 @@ def _validate(config):
     ]
 
     generated = []
-    for entity in expansion.entities:
+    for entity in (*expansion.entities, *([stop] if stop else [])):
         try:
             validated = entity_schema(entity.kind)(entity.options)
         except cv.Invalid as err:
@@ -256,6 +310,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_ZONES): _mapping_or_list,
             cv.Optional(CONF_PROGRAM_DEFAULTS): _optional_mapping,
             cv.Optional(CONF_PROGRAMS): _mapping_or_list,
+            cv.Optional(CONF_STOP_BUTTON): cv.Any(cv.boolean, cv.string_strict, dict),
             cv.Optional(CONF_ON_NAK): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(NakTrigger)}
             ),

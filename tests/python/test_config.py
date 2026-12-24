@@ -33,9 +33,11 @@ COMMITTED = [
 ]
 
 
-def _run(path: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run(
+    path: Path, cwd: Path, command: str = "config", *options: str
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [ESPHOME, "config", str(path)],
+        [ESPHOME, command, *options, str(path)],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -127,14 +129,26 @@ def test_committed_configs(path: Path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_omitted_hub_id_is_rainbird(tmp_path: Path):
+def test_omitted_hub_id_does_not_clash_with_the_namespace(tmp_path: Path):
+    """A hub variable called `rainbird` validates and then does not compile."""
     path = tmp_path / "auto-id.yaml"
     path.write_text(_yaml())
-    result = _run(path, tmp_path)
-    blob = result.stdout + result.stderr
-    assert result.returncode == 0, blob
-    assert "rainbird_zone1_valve_switch" in blob
-    assert "rainbirdcomponent" not in blob
+    result = _run(path, tmp_path, "compile", "--only-generate")
+    assert result.returncode == 0, result.stdout + result.stderr
+    (main,) = tmp_path.glob(".esphome/build/*/src/main.cpp")
+    code = main.read_text()
+    assert re.search(r"\brainbird_hub->set_model_name\(", code)
+    assert not re.search(r"\brainbird->", code)
+
+
+def test_omitted_hub_id_keeps_the_generated_id_prefix(tmp_path: Path):
+    """Those ids are config API, so they do not follow the hub's own default."""
+    config = _config(tmp_path)
+    assert "id: rainbird_zone1_valve_switch" in config
+    assert "id: rainbird_program_a_start_button" in config
+    assert "id: rainbird_stop_button" in config
+    assert "rainbird_hub_" not in config
+    assert "rainbirdcomponent" not in config
 
 
 def test_second_hub_id_is_rainbird_2(tmp_path: Path):
@@ -646,3 +660,59 @@ def test_monitor_receiver_must_differ_from_receiver(tmp_path: Path):
     blob = result.stdout + result.stderr
     assert result.returncode != 0, blob
     assert "monitor_receiver_id must be a different remote_receiver" in blob, blob
+
+
+def _config(tmp_path: Path, **kwargs) -> str:
+    path = tmp_path / "ok.yaml"
+    path.write_text(_yaml(**kwargs))
+    result = _run(path, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+OWN_STOP = """
+button:
+  - platform: rainbird
+    stop:
+      name: Halt
+"""
+
+
+def test_a_hub_that_can_water_has_a_stop_button(tmp_path: Path):
+    assert "rainbird_stop_button" in _config(tmp_path)
+    assert "rainbird_stop_button" not in _config(tmp_path, rainbird_extra="  stop_button: false\n")
+    listening = _config(tmp_path, listen_only=True, transmitter=False)
+    assert "rainbird_stop_button" not in listening
+
+
+def _with_button_first(tmp_path: Path, **kwargs) -> str:
+    """ESPHome validates `button:` before `rainbird:` when the file has it first."""
+    text = _yaml(**kwargs)
+    path = tmp_path / "button-first.yaml"
+    path.write_text(OWN_STOP.lstrip() + text)
+    result = _run(path, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+def test_a_hand_written_stop_button_counts_wherever_it_is(tmp_path: Path):
+    first = _with_button_first(tmp_path)
+    assert "rainbird_stop_button" not in first
+    assert "name: Halt" in first
+
+    (tmp_path / "stop.yaml").write_text(OWN_STOP)
+    packaged = _config(tmp_path, extra="\npackages:\n  stop: !include stop.yaml\n")
+    assert "rainbird_stop_button" not in packaged
+    assert "name: Halt" in packaged
+
+
+def test_a_hand_written_stop_button_replaces_the_hubs(tmp_path: Path):
+    config = _config(tmp_path, extra=OWN_STOP)
+    assert "rainbird_stop_button" not in config
+    assert "name: Halt" in config
+    _expect_fail(
+        tmp_path,
+        "stop_button already creates this button stop",
+        extra=OWN_STOP,
+        rainbird_extra="  stop_button: Stop\n",
+    )

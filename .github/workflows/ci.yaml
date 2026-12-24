@@ -45,6 +45,8 @@ jobs:
           - tests/components/rainbird/test.esp32-ard.yaml
           - tests/components/rainbird/test.esp32-c3-idf.yaml
           - tests/components/rainbird/test.ends-at-only.yaml
+          # The only one that leaves out the hub's id.
+          - examples/minimal.yaml
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -66,7 +68,6 @@ jobs:
           fi
       - name: Check configs
         run: |
-          esphome config examples/minimal.yaml
           esphome config examples/sniffer.yaml
           esphome config tests/components/rainbird/validate.esp32-idf.yaml
       - name: Compile

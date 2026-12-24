@@ -105,6 +105,11 @@ def _check_duplicates(config: dict, domain: str, hub: dict, model) -> None:
         if counts.get(binding, 0) <= 1:
             continue
         if binding in generated_ids:
+            if binding[0] == KindId.STOP:
+                raise cv.Invalid(
+                    f"The rainbird hub's stop_button already creates this {label} "
+                    f"(id {generated_ids[binding]}). Remove this entry or stop_button."
+                )
             raise cv.Invalid(
                 f"The rainbird hub already creates this {label} "
                 f"(id {generated_ids[binding]}). Remove this entry, or turn the hub's "

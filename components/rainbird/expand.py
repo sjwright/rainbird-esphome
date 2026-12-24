@@ -13,14 +13,16 @@ hub. Hand-written ``platform: rainbird`` blocks are what ``packages``,
 from collections.abc import Sequence, Set
 from dataclasses import dataclass
 
-from .const import CONF_DISABLED, CONF_PROGRAM, CONF_ZONE
+from .const import CONF_DISABLED, CONF_PROGRAM, CONF_STOP_BUTTON, CONF_ZONE
 from .entity_kinds import (
     DAYS,
     KINDS,
+    KINDS_BY_ID,
     NO_PROGRAM,
     NO_ZONE,
     EntityKind,
     FanOut,
+    KindId,
     Scope,
     hub_key,
 )
@@ -92,7 +94,7 @@ def fill_name(
 
 def expand(
     model: Model,
-    hub_id: str,
+    id_prefix: str,
     *,
     zones: list | None,
     programs: list | None,
@@ -106,8 +108,8 @@ def expand(
     # mapping means the user listed nothing, so only keys a zone sets itself apply.
     zone_defaults = _defaults(zone_defaults, zone_defaults_set, "zone_defaults")
     program_defaults = _defaults(program_defaults, program_defaults_set, "program_defaults")
-    zone_decls = _zones(model, hub_id, zones, kinds)
-    program_decls = _programs(model, hub_id, programs, kinds)
+    zone_decls = _zones(model, id_prefix, zones, kinds)
+    program_decls = _programs(model, id_prefix, programs, kinds)
     _reject_unknown(zone_defaults, Scope.ZONE, kinds, "zone_defaults")
     _reject_unknown(program_defaults, Scope.PROGRAM, kinds, "program_defaults")
     _reject_default_id(zone_defaults, "zone_defaults")
@@ -156,6 +158,40 @@ def expand(
     return Expansion(tuple(zone_decls), tuple(program_decls), tuple(entities))
 
 
+# The generated controls that can start watering.
+_STARTS_WATERING = (KindId.VALVE, KindId.QUEUE_ZONE, KindId.PROGRAM_START)
+
+
+def stop_button(
+    id_prefix: str, value: object, entities: Sequence[EntityDecl], *, name: str | None = None
+) -> EntityDecl | None:
+    """The hub's own stop button.
+
+    ``id_prefix`` starts its id, as it does the zones' and programs'.
+    ``value`` is what ``stop_button:`` holds, or None when it is absent. Absent, the button comes
+    with any generated entity that can start watering, so a config that can open a valve can
+    also close it. ``name`` replaces the default name.
+    """
+    if value is False:
+        return None
+    if value is None and not any(e.kind.kind_id in _STARTS_WATERING for e in entities):
+        return None
+    options = {} if value is None else _as_mapping(value, CONF_STOP_BUTTON)
+    if name is not None:
+        options.setdefault("name", name)
+    return _declare(
+        KINDS_BY_ID[int(KindId.STOP)],
+        id_prefix,
+        options,
+        zone_number=NO_ZONE,
+        zone_name=None,
+        program=None,
+        item=None,
+        seen={entity.id for entity in entities},
+        device_id=None,
+    )
+
+
 def _defaults(value: dict | None, was_set: bool, label: str) -> dict | None:
     if not was_set:
         return None
@@ -167,7 +203,7 @@ def _defaults(value: dict | None, was_set: bool, label: str) -> dict | None:
 
 
 def _zones(
-    model: Model, hub_id: str, zones: list | None, kinds: Sequence[EntityKind]
+    model: Model, id_prefix: str, zones: list | None, kinds: Sequence[EntityKind]
 ) -> tuple[ZoneDecl, ...]:
     if zones is None:
         zones = [{CONF_ZONE: number} for number in range(1, model.zones + 1)]
@@ -190,7 +226,7 @@ def _zones(
         if number in seen:
             raise ConfigError(f"Zone {number} is listed more than once")
         seen.add(number)
-        zone_id = raw.get("id") or f"{hub_id}_zone{number}"
+        zone_id = raw.get("id") or f"{id_prefix}_zone{number}"
         if not isinstance(zone_id, str):
             raise ConfigError(f"Zone {number} id must be a string")
         name = raw.get("name") or f"Zone {number}"
@@ -204,7 +240,7 @@ def _zones(
 
 
 def _programs(
-    model: Model, hub_id: str, programs: list | None, kinds: Sequence[EntityKind]
+    model: Model, id_prefix: str, programs: list | None, kinds: Sequence[EntityKind]
 ) -> tuple[ProgramDecl, ...]:
     if programs is None:
         programs = [{CONF_PROGRAM: letter} for letter in model.letters]
@@ -233,7 +269,7 @@ def _programs(
             raise ConfigError(f"Program {letter} is listed more than once")
         seen.add(letter)
         index = model.letters.index(letter)
-        program_id = raw.get("id") or f"{hub_id}_program_{letter.lower()}"
+        program_id = raw.get("id") or f"{id_prefix}_program_{letter.lower()}"
         if not isinstance(program_id, str):
             raise ConfigError(f"Program {letter} id must be a string")
         name = raw.get("name") or f"Program {letter}"

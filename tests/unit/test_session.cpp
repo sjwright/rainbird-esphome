@@ -23,6 +23,9 @@ static bool seen(const FakeController &fake, const std::string &request) {
   return std::find(fake.requests.begin(), fake.requests.end(), request) != fake.requests.end();
 }
 
+// A stop nobody answers goes out three times. No other command is repeated.
+static const std::vector<std::string> STOP_UNANSWERED{"40", "40", "40"};
+
 // Drains events up to the first of `kind`.
 static bool take_event_of(Session &session, SessionEventKind kind, SessionEvent *out = nullptr) {
   SessionEvent event;
@@ -338,7 +341,7 @@ TEST_CASE("turning a zone off stops only when that zone is running") {
   FakeController fake;
   REQUIRE(session.control(off, now) == ControlResult::QUEUED);
   run_session(session, fake, now, 5000);
-  CHECK(fake.requests == std::vector<std::string>{"40"});
+  CHECK(fake.requests == STOP_UNANSWERED);
 }
 
 TEST_CASE("valve off cancels every unsent start for its zone without stopping another zone") {
@@ -433,7 +436,7 @@ TEST_CASE("queue mode advances to the next queued zone when that is allowed") {
     REQUIRE(session.control(off, now) == ControlResult::QUEUED);
     run_session(session, fake, now, 5000);
     // 42 is experimental. Without it, turning the valve off stops everything.
-    CHECK(fake.requests == std::vector<std::string>{experimental ? "42 02" : "40"});
+    CHECK(fake.requests == (experimental ? std::vector<std::string>{"42 02"} : STOP_UNANSWERED));
   }
 }
 
@@ -467,7 +470,7 @@ TEST_CASE("queue mode stops when the running zone is the only one queued") {
   REQUIRE(session.control(off, now) == ControlResult::QUEUED);
   FakeController silent;
   run_session(session, silent, now, 5000);
-  CHECK(silent.requests == std::vector<std::string>{"40"});
+  CHECK(silent.requests == STOP_UNANSWERED);
 }
 
 TEST_CASE("queue mode refuses a valve off until the 42 probe has an answer") {
@@ -495,7 +498,7 @@ TEST_CASE("queue mode refuses a valve off until the 42 probe has an answer") {
   REQUIRE(session.control(off, now) == ControlResult::QUEUED);
   FakeController silent;
   run_session(session, silent, now, 5000);
-  CHECK(silent.requests == std::vector<std::string>{"40"});
+  CHECK(silent.requests == STOP_UNANSWERED);
 }
 
 TEST_CASE("without 04, a probe that timed out is not assumed with the refused ones") {

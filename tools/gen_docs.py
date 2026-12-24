@@ -93,7 +93,7 @@ def render() -> str:
     lines.append("### Controller entities")
     lines.append("")
     lines.append(
-        "These are only written by hand, as `platform: rainbird` entries under the type's domain."
+        "These are written by hand, as `platform: rainbird` entries under the type's domain. Only `stop` is also created by the hub."
     )
     lines.append("")
     lines += _table(ek, ek.Scope.CONTROLLER, hub=False)

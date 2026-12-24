@@ -13,7 +13,8 @@ namespace esphome::rainbird {
 // duplicate-reply counting. The hub passes the time in and sends whatever
 // next_transmission() returns, so all of this runs in host tests.
 
-enum class Priority : uint8_t { USER = 0, FOLLOW_UP = 1, POLL = 2 };
+// STOP is for the stop command alone: it goes ahead of everything and has a queue slot of its own.
+enum class Priority : uint8_t { STOP = 0, USER, FOLLOW_UP, POLL };
 
 struct LinkTiming {
   uint32_t timeout_ms{400};  // after the end of the first copy (SPEC 2.3: reply ~30 ms later)
@@ -28,7 +29,7 @@ enum class Delivery : uint8_t {
   NORMAL,
   // The same copies, never retried. send_raw: the bytes go out as the LNK2 would send them, once.
   NO_RETRY,
-  // One copy, never retried. Commands and page writes: the controller may act on every copy it
+  // One copy, never retried. Commands (stop aside) and page writes: the controller may act on every copy it
   // hears, and a lost reply does not mean it did nothing.
   ONCE,
 };
@@ -58,7 +59,7 @@ uint32_t frame_air_ms(size_t bytes);
 
 class LinkCore {
  public:
-  static constexpr size_t QUEUE_CAP = 32;
+  static constexpr size_t QUEUE_CAP = 32;  // and one more that only Priority::STOP can take
   static constexpr size_t DONE_CAP = 4;
 
   explicit LinkCore(const LinkTiming &timing = LinkTiming{});
@@ -83,6 +84,18 @@ class LinkCore {
   void drop_queued(Priority priority);
   // Cancel unsent requests with this tag. No completion is produced; the caller owns the cancellation.
   size_t cancel_queued(uint32_t tag);
+  // Cancels every unsent request `match(request, tag)` accepts, in the same way.
+  template<typename Match> size_t cancel_queued_if(Match match) {
+    size_t kept = 0;
+    for (size_t i = 0; i < this->count_; i++) {
+      if (!match(this->queue_[i].request, this->queue_[i].tag)) {
+        this->queue_[kept++] = this->queue_[i];
+      }
+    }
+    size_t cancelled = this->count_ - kept;
+    this->count_ = kept;
+    return cancelled;
+  }
   // Nothing queued, nothing in flight, nothing waiting to be collected.
   bool idle() const { return !this->busy_ && this->count_ == 0 && this->done_count_ == 0; }
 
@@ -101,13 +114,14 @@ class LinkCore {
     Delivery delivery{Delivery::NORMAL};
   };
 
+  static size_t capacity_(Priority priority) { return priority == Priority::STOP ? QUEUE_CAP + 1 : QUEUE_CAP; }
   bool take_next_(Pending *out);
   bool push_front_(const Pending &pending);
   void complete_(const Completion &completion);
   void fail_(const Pending &pending);
 
   LinkTiming timing_;
-  Pending queue_[QUEUE_CAP]{};
+  Pending queue_[QUEUE_CAP + 1]{};
   size_t count_{0};
   Completion done_[DONE_CAP]{};
   size_t done_count_{0};

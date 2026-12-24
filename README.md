@@ -53,7 +53,8 @@ rainbird:
 ```
 
 That gives each listed zone a valve switch and a run-duration number, and each
-program (A, B and C) a run button and a seasonal-adjust number. If a transmitter
+program (A, B and C) a run button and a seasonal-adjust number. It also gives the
+hub a "Stop watering" button. If a transmitter
 or receiver setting will not work for this protocol, validation says which and
 what to set.
 
@@ -70,6 +71,7 @@ still has its LNK2 fitted.
 
 | Key | Default | What it does |
 |-----|---------|--------------|
+| `id` | generated | Set one to refer to the hub from `rainbird_id:` or a lambda. Generated ids start with it, or with `rainbird` if you leave it out. ESPHome does not allow `rainbird` itself. |
 | `model` | required | `ESP-TM2`, the only model so far. Not case-sensitive. |
 | `transmitter_id`, `receiver_id` | the only one of each | The `remote_transmitter` and `remote_receiver` to use. |
 | `update_interval` | `15s` | How often the controller is polled when idle. It is polled every 3 s while watering and for 30 s after a command. `never` sends nothing except `rainbird.send_raw`. |
@@ -85,8 +87,9 @@ still has its LNK2 fitted.
 | `monitor_receiver_id` | none | A second receiver on the controller's RX line, to log another master's requests. For protocol work. |
 | `zone_defaults`, `zones` | all 12 zones | See below. `zones: []` creates none. |
 | `program_defaults`, `programs` | all 3 programs | See below. `programs: []` creates none. |
+| `stop_button` | on | The "Stop watering" button. `false` leaves it out; a name or a button schema changes it. By default it comes with any generated entity that can start watering, unless `listen_only` is on or the config has its own `stop:` button. With `zones: []` and `programs: []` nothing is generated, so set `stop_button: true` if you write the valves by hand. |
 | `on_nak` | | Runs when the controller refuses a request. Variables `command` and `code`. |
-| `on_no_reply` | | Runs when a command got no answer at all. It is not sent again. Variable `command`. |
+| `on_no_reply` | | Runs when a command got no answer at all, or was dropped before the controller took it. It is not sent again. Do not press Stop from here: with the controller gone, that repeats until it answers. Variable `command`. |
 | `on_frame` | | Runs for every valid reply. Variable `payload`, a `std::vector<uint8_t>`. |
 
 ## Zones and programs
@@ -126,7 +129,8 @@ rainbird:
   settings are merged over the defaults.
 - **Names.** `{zone}`, `{program}`, `{day}` and `{slot}` in a name are filled in.
 - **Ids.** A zone's id defaults to `<hub id>_zone<N>` and a program's to
-  `<hub id>_program_<letter>`. Each generated entity's id is the zone or program
+  `<hub id>_program_<letter>`. With no `id:` on the hub they are `rainbird_zone<N>`
+  and `rainbird_program_<letter>`. Each generated entity's id is the zone or program
   id, an underscore and the hub key: `front_lawn_valve_switch`. Keys that make
   several entities add the program letter, day or slot:
   `front_lawn_run_time_numbers_a`.
@@ -195,7 +199,7 @@ Set under a program or in `program_defaults` by hub key, or written by hand with
 
 ### Controller entities
 
-These are only written by hand, as `platform: rainbird` entries under the type's domain.
+These are written by hand, as `platform: rainbird` entries under the type's domain. Only `stop` is also created by the hub.
 
 | Platform key | Type | Default name | Writes | Notes |
 |---|---|---|---|---|
@@ -214,7 +218,7 @@ These are only written by hand, as `platform: rainbird` entries under the type's
 | `firmware_version` | text_sensor | `Controller firmware` | read-only |  |
 | `serial_number` | text_sensor | `Controller serial` | read-only |  |
 | `schedule_changed` | text_sensor | `Schedule last changed` | read-only | Needs `time_id`. |
-| `stop` | button | `Stop watering` | command | Stops all watering. |
+| `stop` | button | `Stop watering` | command | Stops all watering. The hub creates one by itself: see `stop_button`. |
 | `advance` | button | `Next zone` | command | Moves on to the next queued zone. Needs `experimental: true`. |
 | `test_all_zones` | button | `Test all zones` | command | Runs every zone for the test duration. Needs `experimental: true`. |
 | `sync_clock` | button | `Sync controller clock` | command | Needs `time_id`. |
@@ -260,11 +264,23 @@ these. Include it as a package; `examples/full.yaml` shows how.
 - **Commands are sent once.** A command whose reply is lost is not sent again,
   because the controller may already have acted on it. The log says so and
   `on_no_reply` runs; the next poll shows what happened.
+- **Stop is the exception.** It goes ahead of everything else, cancels any start
+  that has not been sent yet, and is sent up to three times until the controller
+  answers. It is tried even while the controller is not answering, because the
+  fault may be in the replies alone. A controller that has restarted refuses it,
+  so it is sent again after the new handshake; after two minutes without one it
+  is given up on, and `on_no_reply` runs. Turning off a zone switch that shows
+  on works the same way.
 - **When the controller stops answering**, sensors and numbers go to unknown,
   binary sensors lose their state, and waiting commands are dropped. Switches,
   selects, times and most text sensors cannot show unknown and keep their last
-  value; the `connected` sensor says whether to trust them. Everything is read
-  again when the controller answers.
+  value; the `connected` sensor says whether to trust them. It is also off while
+  a controller answers but refuses to be identified. Everything is read
+  again when the controller answers, and commands wait until it has confirmed it
+  is the same model.
+- **A controller that restarts is identified again.** It refuses every request
+  until a new handshake is done. The hub notices, shows its values as unknown and
+  starts over, usually within one poll.
 - **Schedule edits go a page at a time.** Each one reads the page, changes the
   field, writes the page back and reads it again. Edits to the same page made
   together, such as a script setting several watering days, share one read and

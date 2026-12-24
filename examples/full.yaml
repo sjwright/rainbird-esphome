@@ -140,7 +140,7 @@ rainbird:
         level: WARN
         format: "Controller refused 0x%02X, code 0x%02X"
         args: [command, code]
-  # A command that got no answer at all. It is sent once and never repeated, so this is
+  # A command that got no answer at all, or was dropped. It is not sent again, so this is
   # the place to raise a notification.
   on_no_reply:
     - logger.log:

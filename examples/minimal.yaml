@@ -1,4 +1,4 @@
-# Smallest config that validates, on an original ESP32.
+# Smallest config that works, on an original ESP32.
 # This checks out the component from the working tree. A published config uses
 # source: github://sjwright/rainbird-esphome instead of the local path.
 # Flashed, it polls the controller and gives each zone a valve switch and a run duration.

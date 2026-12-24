@@ -90,7 +90,7 @@ The examples are files, so CI can validate them:
 
 | File | What it is |
 |------|------------|
-| `examples/minimal.yaml` | The smallest config that validates |
+| `examples/minimal.yaml` | The smallest config that works. CI compiles it. |
 | `examples/full.yaml` | Every option and every entity, with comments |
 | `examples/sniffer.yaml` | `listen_only`, a monitor receiver, `dump: raw` and `send_raw`, for protocol work |
 | `packages/ha-actions.yaml` | Home Assistant actions (`run_zone`, `queue_zone`, `set_rain_delay`, `stop_watering`), includable as a remote package |
@@ -108,7 +108,7 @@ entity actions (4.5).
 
 | Key | Type | Default | Notes |
 |-----|------|---------|-------|
-| `id` | ID | auto | `RainbirdComponent` |
+| `id` | ID | generated | `RainbirdComponent`. The default is `rainbird_hub`, then `rainbird_2`. An id becomes a global C++ variable, so `rainbird` itself would clash with the component's namespace. Generated ids still start with `rainbird_`. |
 | `model` | string | **required** | `ESP-TM2`, the only model (section 7). Anything else is rejected with a link to the issue tracker. |
 | `transmitter_id` | ID of `remote_transmitter` | the only one | Checked at final validation (6.1) |
 | `receiver_id` | ID of `remote_receiver` | the only one | Checked at final validation (6.1) |
@@ -126,8 +126,9 @@ entity actions (4.5).
 | `handshake` | bool | `true` | Runs the `06`/`07` challenge exchange before `02` (SPEC 5.0). A controller that refuses `06` is identified without it. |
 | `zone_defaults`, `zones` | see 4.2 | all 12 zones | `zones: []` creates none |
 | `program_defaults`, `programs` | see 4.3 | all programs | `programs: []` creates none |
+| `stop_button` | bool, name or button schema | on | "Stop watering". Generated with any generated entity that starts watering, unless `listen_only` is on or the config has its own `stop:` button |
 | `on_nak` | automation | | Variables `command`, `code` |
-| `on_no_reply` | automation | | A command got no answer and is not sent again. Variable `command` |
+| `on_no_reply` | automation | | A command got no answer, or was dropped before the controller took it, and is not sent again. Variable `command` |
 | `on_frame` | automation | | Variable `payload` (`std::vector<uint8_t>`) for every valid reply. The monitor receiver's requests are only logged. |
 
 **Internal constants, not options.** Only one that turns out to need tuning per
@@ -136,7 +137,7 @@ installation would become an option.
 | Constant | Value | Notes |
 |----------|---------------|-------|
 | Request timeout | 400 ms | From the end of the first copy of a request. An escaped queue reply can reach 64 bytes, about 214 ms on the wire, plus about 30 ms of controller turnaround. |
-| Retries | 2 | For timeouts and bad frames on reads. A NAK is never retried. Commands, schedule writes and `send_raw` are never retried, so a lost reply cannot run a command the controller already acted on. |
+| Retries | 2 | For timeouts and bad frames on reads. A NAK is never retried. Commands other than stop, schedule writes and `send_raw` are never retried, so a lost reply cannot run a command the controller already acted on. |
 | Duplicate 2-byte requests | on | Copies the LNK2 habit (SPEC 2.3) for reads and `send_raw`. Commands and schedule writes go as one copy, because the controller may act on each. |
 | Fast poll interval | 3 s | While watering, and for 30 s after a command |
 | Gap between transactions | 20 ms | |
@@ -154,7 +155,7 @@ installation would become an option.
 | Key | Default | Notes |
 |-----|---------|-------|
 | `zone` | **required** | 1 to the model's maximum (12 on the TM2). Each zone number can appear only once. |
-| `id` | `<hub id>_zone<N>` | Prefix for the zone's generated entity IDs (D9). Also accepted by `rainbird.zone.start`. |
+| `id` | `<hub id>_zone<N>`, or `rainbird_zone<N>` if the hub has no `id` | Prefix for the zone's generated entity IDs (D9). Also accepted by `rainbird.zone.start`. |
 | `name` | `Zone N` | Fills the `{zone}` placeholder, and is used in the `queue` text |
 | `disabled` | `false` | Generates no entities for this zone |
 | `device_id` | – | Passed to every entity of the zone, to group a zone as an ESPHome sub-device |
@@ -217,7 +218,7 @@ control refuse every press (`entity_checks.py`).
 | Key | Default | Notes |
 |-----|---------|-------|
 | `program` | **required** | `A`–`C` on the TM2. Stored as 0–2. |
-| `id` | `<hub id>_program_<a>` | Prefix for the program's generated entity IDs |
+| `id` | `<hub id>_program_<a>`, or `rainbird_program_<a>` if the hub has no `id` | Prefix for the program's generated entity IDs |
 | `name` | `Program A` | Fills `{program}`, and is used in the text of `active_program` and `queue` |
 
 **Generated entities.** The table is in README.md. Where each one's value
@@ -723,20 +724,42 @@ for up to 24.8 days after a long idle spell or the millis() wrap.
 - **Errors.** A timeout or bad frame is retried, then counted as a link
   error. Commands and schedule writes go as one copy and are never retried:
   the controller may act on every copy it hears, and a lost reply does not
-  mean it did nothing. `send_raw` is never retried either (4.1). A command or
-  `send_raw` that gets no reply is logged and raises `on_no_reply`. Three
-  failures in a row set `connected` off, and polling stays at
+  mean it did nothing. Stop (`40`) is the exception, below. `send_raw` is
+  never retried either (4.1). A command or `send_raw` that gets no reply is
+  logged and raises `on_no_reply`. Three failures in a row set `connected` off, and polling stays at
   `update_interval`. A controller that has never answered is down at the
   first request that fails, so a wiring fault shows within a second or two
   of boot; the log then says whether the receiver heard nothing or heard
   bursts with no valid frame. While it is off, commands and schedule edits are
-  refused, and any still queued are dropped: a command must not run minutes
-  later, or on a different controller. `ControllerState` is emptied at the
+  refused, and any still queued are dropped and reported: a command must not run
+  minutes later, or on a different controller. If it goes off during startup,
+  the rest of startup is dropped as well and read once the controller answers.
+  When it comes back, `02` is asked again, and commands wait until it names the
+  model that was identified. Another model starts the session over. `ControllerState` is emptied at the
   same moment, keeping only which zones exist: a zone shown running may have
   stopped since. The hub shows what it can as unknown (6.5), and everything,
   the schedule included, is read again when the controller answers. After
   five minutes down, the hub starts again at step 1 of the
   startup below, in case the controller was replaced or reflashed.
+- **Stop** has the top priority and a queue slot of its own. It cancels every
+  unsent request that starts watering, since it would otherwise overtake them,
+  and it is retried like a read: stopping twice does no harm. It is sent with
+  the link down too, because the fault may be in the replies alone. Turning off
+  a valve switch that last showed on is a stop until that zone has been read
+  again. A stop asked for during the handshake is held until that is over, and
+  so is one refused as unsupported, until another reply shows that the session
+  was there after all. A held stop goes to the next session, or, if the
+  handshake gets no answer at all, out at once. After two minutes it is dropped
+  and reported, since it could end watering that began later. It needs an
+  accepted model id to have been seen, and no other model since.
+- **A lost session.** A controller that needs the handshake refuses everything
+  with NAK `01` until it is done (SPEC 5.0), so one that restarts would look
+  connected and refuse every request for good. A NAK with bit 0 set is followed
+  by `02`, which every controller answers, asked again each poll until it is
+  answered. If that is refused too, the hub reports the link down, forgets what
+  it read and starts again at step 0 below, at once but at most once per
+  `update_interval`. Until a controller has been identified, its answers do not
+  count as connected. That a restart needs a new handshake is inferred.
 - **Only the answer to the request in flight updates state** in active mode.
   A late or duplicate reply is older than what that request brings.
 - **A schedule edit checks each answer's kind**: the page itself for the read
@@ -760,8 +783,8 @@ for up to 24.8 days after a long idle spell or the millis() wrap.
 - **NAKs** are logged and raise `on_nak`. The command is marked unsupported
   for the session when `nak_is_unsupported(code)` is true (bit 0 set). A NAK
   without bit 0 is logged as a likely encoding bug.
-- **Queue priority:** user commands, then follow-up reads, then the poll
-  cycle.
+- **Queue priority:** stop, then user commands, then follow-up reads, then the
+  poll cycle.
 - **Follow-up reads** after any ACKed control command are the model's *short
   poll* (6.4), the same list the fast poll uses. That way a `0005` without
   `4C` gets its own fallback reads. Commands in a row, such as the clock's
@@ -777,8 +800,10 @@ for up to 24.8 days after a long idle spell or the millis() wrap.
    challenge, then `07` with our answer to the controller's. A controller
    that refuses `06` has none, and startup carries on.
 1. `02` model and protocol. If the model ID isn't accepted (D12), an error
-   is logged, the hub stays read-only, and `model` reports the mismatch.
-2. `0B` firmware, `05` serial, `03 00` available zones.
+   is logged, the hub stays read-only, and `model` reports the mismatch. A
+   refusal is not an answer: the next poll starts again at step 0.
+2. `0B` firmware, `05` serial, `03 00` available zones. One that timed out is
+   asked again with the unanswered probes.
 3. `04` probes for the six optional commands (`4C`, `4A`, `42`, `4B`,
    `49`, `3A`). If `04` itself is refused with a NAK and no probe is
    answered, every optional command is assumed until its own NAK (bit 0)
@@ -837,7 +862,8 @@ queue another while one is pending.
 
 - **On** sends `39` (or `4B` in `queue` mode) with that zone's
   `run_duration_number` value. The switch turns on once `3F` confirms it.
-- **Off, `start` mode:** sends `40` (stop all) if this zone is running.
+- **Off, `start` mode:** sends `40` (stop all) if this zone is running, or
+  last was and has not been read since the controller stopped answering (6.3).
 - **Off, `queue` mode:** for the running zone, sends `42` with the next queued
   zone's number (advance) so the rest of the queue carries on. This only
   applies with `experimental: true` on a controller that supports `42`;
@@ -986,7 +1012,7 @@ tested, in Python or C++: it would encode guesses.
 | Untrusted input | `test_fuzz.cpp`: random and damaged timings, bits and payloads through every decode path, the session and the entity layer, with fixed seeds. |
 | Expansion and IDs | pytest on `entity_kinds.py` and the hub expansion: defaults merge, `false`, string shorthand, placeholders, generated IDs (D9). |
 | Generated files | pytest fails when `entity_kind.h`, `model_limits.h` or the README tables are out of date (5.3). |
-| Schema and codegen | `esphome compile` on every `tests/components/rainbird/test.*.yaml`, and `esphome config` on `validate.*.yaml` and the examples. `test_config.py` checks that each final-validation rule (6.1) fires, and that `send_raw` without `experimental`, an unknown model, and S2/C2 targets are rejected. It is skipped where `esphome` is not installed. |
+| Schema and codegen | `esphome compile` on every `tests/components/rainbird/test.*.yaml` and on `examples/minimal.yaml`, and `esphome config` on `validate.*.yaml` and the other examples. `test_config.py` checks that each final-validation rule (6.1) fires, and that `send_raw` without `experimental`, an unknown model, and S2/C2 targets are rejected. It is skipped where `esphome` is not installed. |
 | Lint | ruff, clang-format check, yamllint |
 | Hardware | On the real controller; HISTORY.md has the phases |
 
@@ -1035,7 +1061,7 @@ updated, the matching `[inferred]` tag becomes `[wire]`, and the default or
 | RMT memory runs out on an original ESP32 (512 symbols) | Receive 448 + transmit 64 fits. A monitor receiver needs 448 too, so the sniffer setup with two receivers needs an S3. Final validation adds up every RMT user's `rmt_symbols` and fails early. S3, C3 and C6 don't have this constraint, thanks to RX ping-pong. |
 | `remote_receiver` or `remote_transmitter` change behaviour in a future ESPHome | CI against `min_version`, the latest stable release and weekly `dev`. Final validation pins the settings we depend on. Replay tests use the receiver's own raw format, so a format change shows up immediately. |
 | A bad schedule write corrupts the controller's programs | Writes are off by default. The model gate (D12) applies. Every write goes through one read-modify-write routine with confirmation and hex logging, and each page type is tested on its own. |
-| Generated entity count is high (12 zones × up to 7, 3 programs × up to 21) | Only valve and duration per zone, and run button and seasonal adjust per program, are generated by default. Everything else is opt-in. |
+| Generated entity count is high (12 zones × up to 7, 3 programs × up to 21) | Only valve and duration per zone, run button and seasonal adjust per program, and one stop button are generated by default. Everything else is opt-in. |
 | ESPHome API churn in code generation helpers and the `datetime` platform | Same CI matrix. Compatibility shims are used where the docs give one (`ESPHOME_LOG_TAG`). |
 | Two hubs or an LNK2 on the same controller | Not supported while transmitting. `listen_only` is the only supported way to share the bus. |
 

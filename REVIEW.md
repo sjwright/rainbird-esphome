@@ -102,6 +102,15 @@ sizes the new receiver's buffer from the 42-byte figure.
 
 ## To confirm on hardware
 
+### A controller that restarts on its own
+
+The hub now does a new handshake when the controller refuses everything with NAK
+`01` (PLAN 6.3). That a TM2 needs one after its own restart is inferred from SPEC
+5.0. Power-cycle only the controller and leave the ESP running: the log should
+say the session was lost, then "Handshake: complete". Also worth checking is that
+`40` is harmless with nothing running, because a stop is now sent up to three
+times.
+
 ### A 2-byte command sent as one copy
 
 The LNK2 sends every 2-byte request twice, back to back (SPEC 2.3, question
